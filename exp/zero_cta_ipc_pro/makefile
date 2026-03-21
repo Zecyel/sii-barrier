@@ -22,6 +22,7 @@ optimized_zero_cta_barrier: test_barrier_optimized.cu
 run: optimized_zero_cta_barrier
 	mpirun --allow-run-as-root -np $(NPROCS) \
 		--mca coll ^ucc,hcoll --mca btl tcp,self --mca pml ob1 \
+		--mca btl_tcp_if_include eth0 \
 		./optimized_zero_cta_barrier $(ITERS) $(ALGORITHM)
 
 # Run all optimization algorithms sequentially for comparison
@@ -32,6 +33,7 @@ run_all: optimized_zero_cta_barrier
 		echo "Algorithm $$alg:"; \
 		mpirun --allow-run-as-root -np $(NPROCS) \
 			--mca coll ^ucc,hcoll --mca btl tcp,self --mca pml ob1 \
+			--mca btl_tcp_if_include eth0 \
 			./optimized_zero_cta_barrier $(ITERS) $$alg; \
 		echo ""; \
 	done
@@ -40,21 +42,25 @@ run_all: optimized_zero_cta_barrier
 run_scale_2: optimized_zero_cta_barrier
 	mpirun --allow-run-as-root -np 2 \
 		--mca coll ^ucc,hcoll --mca btl tcp,self --mca pml ob1 \
+		--mca btl_tcp_if_include eth0 \
 		./optimized_zero_cta_barrier $(ITERS) $(ALGORITHM)
 
 run_scale_4: optimized_zero_cta_barrier
 	mpirun --allow-run-as-root -np 4 \
 		--mca coll ^ucc,hcoll --mca btl tcp,self --mca pml ob1 \
+		--mca btl_tcp_if_include eth0 \
 		./optimized_zero_cta_barrier $(ITERS) $(ALGORITHM)
 
 run_scale_8: optimized_zero_cta_barrier
 	mpirun --allow-run-as-root -np 8 \
 		--mca coll ^ucc,hcoll --mca btl tcp,self --mca pml ob1 \
+		--mca btl_tcp_if_include eth0 \
 		./optimized_zero_cta_barrier $(ITERS) $(ALGORITHM)
 
 run_scale_16: optimized_zero_cta_barrier
 	mpirun --allow-run-as-root -np 16 \
 		--mca coll ^ucc,hcoll --mca btl tcp,self --mca pml ob1 \
+		--mca btl_tcp_if_include eth0 \
 		./optimized_zero_cta_barrier $(ITERS) $(ALGORITHM)
 
 # Performance comparison across scales
@@ -65,6 +71,7 @@ benchmark_scales: optimized_zero_cta_barrier
 		echo "Scale $$scale:"; \
 		mpirun --allow-run-as-root -np $$scale \
 			--mca coll ^ucc,hcoll --mca btl tcp,self --mca pml ob1 \
+			--mca btl_tcp_if_include eth0 \
 			./optimized_zero_cta_barrier $(ITERS) $(ALGORITHM); \
 		echo ""; \
 	done
