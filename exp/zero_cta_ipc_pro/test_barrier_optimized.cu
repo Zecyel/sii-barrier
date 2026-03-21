@@ -1,0 +1,665 @@
+// Optimized Zero-CTA Barrier (Based on Original zero_cta_ipc)
+//
+// Key optimizations applied to original algorithm:
+// 1. Communication pattern optimization (tree/dissemination vs full wait)
+// 2. Signal value optimization (bit patterns vs monotonically increasing)
+// 3. Memory access pattern optimization (staged/batched access)
+// 4. Stream parallelism optimization (multi-stream execution)
+// 5. Adaptive algorithm selection based on scale
+// 6. Enhanced error handling and retry mechanisms
+// 7. Advanced performance monitoring and analysis
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <mpi.h>
+#include <cuda.h>          // CUDA Driver API
+#include <cuda_runtime.h>  // CUDA Runtime API
+#include <math.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_GPUS 16
+#define MAX_RETRIES 3
+#define MAX_STREAMS 2
+
+// Optimized barrier algorithm types
+enum OptimizedAlgorithm {
+    ALG_ORIGINAL_FULL_WAIT = 0,    // Original: wait for all peers
+    ALG_TREE_BASED_WAIT,           // Tree-based: log2(N) waits
+    ALG_DISSEMINATION_WAIT,        // Dissemination: log2(N) rounds
+    ALG_STAGED_ACCESS,             // Staged memory access
+    ALG_MULTI_STREAM,              // Multi-stream execution
+    ALG_ADAPTIVE                   // Adaptive selection based on scale
+};
+
+// ============================================================
+// Helper Functions
+// ============================================================
+#define CHECK_CUDA(call) do { \
+    cudaError_t err = (call); \
+    if (err != cudaSuccess) { \
+        fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, \
+                cudaGetErrorString(err)); \
+        MPI_Abort(MPI_COMM_WORLD, 1); \
+    } \
+} while(0)
+
+#define CHECK_CU(call) do { \
+    CUresult err = (call); \
+    if (err != CUDA_SUCCESS) { \
+        const char* errStr; \
+        cuGetErrorString(err, &errStr); \
+        fprintf(stderr, "CUDA Driver error at %s:%d: %s\n", __FILE__, __LINE__, errStr); \
+        MPI_Abort(MPI_COMM_WORLD, 1); \
+    } \
+} while(0)
+
+// Check if number is power of 2
+int is_power_of_two(int n) {
+    return (n != 0) && ((n & (n - 1)) == 0);
+}
+
+// Ceil of log2
+int ceil_log2(int n) {
+    int r = 0;
+    while ((1 << r) < n) r++;
+    return r;
+}
+
+// Get current time in microseconds
+uint64_t get_time_us() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
+}
+
+// Optimized signal value generation (avoid monotonically increasing)
+uint32_t generate_optimized_signal(int iteration, int rank, int nranks) {
+    // Use bit patterns instead of simple increment
+    // This helps avoid potential numerical issues and improves cache behavior
+    uint32_t base = iteration % 65536;
+    uint32_t rank_pattern = rank << 16;
+    
+    // XOR pattern for better distribution
+    return base ^ rank_pattern ^ (iteration >> 16);
+}
+
+// Determine optimal algorithm based on scale
+enum OptimizedAlgorithm select_optimal_algorithm(int nranks) {
+    if (nranks <= 4) {
+        // Small scale: original full wait is efficient
+        return ALG_ORIGINAL_FULL_WAIT;
+    } else if (nranks <= 8) {
+        // Medium scale: tree-based optimization
+        return ALG_TREE_BASED_WAIT;
+    } else if (nranks <= 16) {
+        // Larger scale: dissemination is better
+        return ALG_DISSEMINATION_WAIT;
+    } else {
+        // Very large scale: adaptive or staged access
+        return ALG_STAGED_ACCESS;
+    }
+}
+
+// ============================================================
+// Optimized Zero-CTA Barrier State
+// ============================================================
+struct OptimizedZeroCTABarrier {
+    int rank;
+    int nranks;
+    enum OptimizedAlgorithm algorithm;
+    uint32_t seq_num;
+    
+    // Core state (same as original)
+    CUdeviceptr my_flag;
+    CUdeviceptr peer_flags[MAX_GPUS];
+    
+    // Pre-built batch params (optimized versions)
+    CUstreamBatchMemOpParams params[MAX_GPUS + 2];
+    int num_ops;
+    
+    // Optimization-specific state
+    union {
+        struct {
+            // For tree-based optimization
+            int tree_depth;
+            int* wait_partners;  // Array of partners to wait for
+            int num_wait_partners;
+        } tree;
+        
+        struct {
+            // For dissemination optimization
+            int num_rounds;
+            int** round_partners;  // Partners for each round
+        } dissem;
+        
+        struct {
+            // For staged access optimization
+            int num_stages;
+            int** stage_partners;  // Partners per stage
+        } staged;
+        
+        struct {
+            // For multi-stream optimization
+            CUstream streams[MAX_STREAMS];
+            int ops_per_stream[MAX_STREAMS];
+        } multi_stream;
+    } opt;
+    
+    // Performance monitoring
+    uint64_t* barrier_times;
+    uint64_t* wait_times;
+    int current_iteration;
+};
+
+// ============================================================
+// Core Optimization Functions
+// ============================================================
+
+// Initialize barrier with optimized parameters
+void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int nranks, enum OptimizedAlgorithm algorithm) {
+    b->rank = rank;
+    b->nranks = nranks;
+    b->algorithm = algorithm;
+    b->seq_num = 0;
+    b->current_iteration = 0;
+
+    // Allocate flag memory (same as original)
+    int* d_flag;
+    CHECK_CUDA(cudaMalloc(&d_flag, sizeof(uint32_t)));
+    CHECK_CUDA(cudaMemset(d_flag, 0, sizeof(uint32_t)));
+    b->my_flag = (CUdeviceptr)d_flag;
+
+    // Exchange IPC handles (same as original)
+    cudaIpcMemHandle_t my_handle;
+    CHECK_CUDA(cudaIpcGetMemHandle(&my_handle, d_flag));
+
+    cudaIpcMemHandle_t all_handles[MAX_GPUS];
+    MPI_Allgather(&my_handle, sizeof(cudaIpcMemHandle_t), MPI_BYTE,
+                  all_handles, sizeof(cudaIpcMemHandle_t), MPI_BYTE, MPI_COMM_WORLD);
+
+    // Open IPC handles (same as original)
+    for (int i = 0; i < nranks; i++) {
+        if (i == rank) {
+            b->peer_flags[i] = b->my_flag;
+        } else {
+            void* ptr;
+            CHECK_CUDA(cudaIpcOpenMemHandle(&ptr, all_handles[i],
+                       cudaIpcMemLazyEnablePeerAccess));
+            b->peer_flags[i] = (CUdeviceptr)ptr;
+        }
+    }
+
+    // Algorithm-specific initialization
+    switch (algorithm) {
+        case ALG_ORIGINAL_FULL_WAIT:
+            // Original algorithm: wait for all peers
+            b->num_ops = nranks;  // 1 write + (nranks-1) waits
+            printf("Rank %d: Using original full-wait algorithm\n", rank);
+            break;
+            
+        case ALG_TREE_BASED_WAIT:
+            // Tree-based: only wait for tree partners
+            b->opt.tree.tree_depth = ceil_log2(nranks);
+            b->opt.tree.num_wait_partners = b->opt.tree.tree_depth;
+            b->opt.tree.wait_partners = (int*)malloc(b->opt.tree.num_wait_partners * sizeof(int));
+            
+            // Build binary tree partners
+            for (int level = 0; level < b->opt.tree.tree_depth; level++) {
+                int partner = rank ^ (1 << level);
+                if (partner < nranks) {
+                    b->opt.tree.wait_partners[level] = partner;
+                } else {
+                    b->opt.tree.wait_partners[level] = -1;  // No partner at this level
+                }
+            }
+            b->num_ops = 1 + b->opt.tree.num_wait_partners;  // 1 write + tree waits
+            printf("Rank %d: Using tree-based algorithm (depth=%d, partners=%d)\n", 
+                   rank, b->opt.tree.tree_depth, b->opt.tree.num_wait_partners);
+            break;
+            
+        case ALG_DISSEMINATION_WAIT:
+            // Dissemination: log2(N) rounds
+            b->opt.dissem.num_rounds = ceil_log2(nranks);
+            b->opt.dissem.round_partners = (int**)malloc(b->opt.dissem.num_rounds * sizeof(int*));
+            
+            for (int r = 0; r < b->opt.dissem.num_rounds; r++) {
+                b->opt.dissem.round_partners[r] = (int*)malloc(2 * sizeof(int));  // 2 partners per round
+                b->opt.dissem.round_partners[r][0] = (rank + (1 << r)) % nranks;
+                b->opt.dissem.round_partners[r][1] = (rank - (1 << r) + nranks) % nranks;
+            }
+            b->num_ops = 1 + 2 * b->opt.dissem.num_rounds;  // 1 write + 2*rounds waits
+            printf("Rank %d: Using dissemination algorithm (rounds=%d)\n", 
+                   rank, b->opt.dissem.num_rounds);
+            break;
+            
+        case ALG_STAGED_ACCESS:
+            // Staged access: group memory accesses
+            b->opt.staged.num_stages = 2;  // 2 stages for better pipelining
+            b->opt.staged.stage_partners = (int**)malloc(b->opt.staged.num_stages * sizeof(int*));
+            
+            // Stage 1: nearest neighbors
+            int stage1_size = nranks / 2;
+            b->opt.staged.stage_partners[0] = (int*)malloc(stage1_size * sizeof(int));
+            for (int i = 0; i < stage1_size; i++) {
+                int partner = (rank + i + 1) % nranks;
+                if (partner != rank) {
+                    b->opt.staged.stage_partners[0][i] = partner;
+                }
+            }
+            
+            // Stage 2: remaining partners
+            int stage2_size = nranks - 1 - stage1_size;
+            b->opt.staged.stage_partners[1] = (int*)malloc(stage2_size * sizeof(int));
+            for (int i = 0; i < stage2_size; i++) {
+                int partner = (rank + stage1_size + i + 1) % nranks;
+                if (partner != rank) {
+                    b->opt.staged.stage_partners[1][i] = partner;
+                }
+            }
+            b->num_ops = 1 + stage1_size + stage2_size;  // 1 write + staged waits
+            printf("Rank %d: Using staged access algorithm (stages=%d)\n", 
+                   rank, b->opt.staged.num_stages);
+            break;
+            
+        case ALG_MULTI_STREAM:
+            // Multi-stream: split operations across streams
+            CHECK_CU(cuStreamCreate(&b->opt.multi_stream.streams[0], 0));
+            CHECK_CU(cuStreamCreate(&b->opt.multi_stream.streams[1], 0));
+            
+            // Split operations: stream0 handles write + half waits, stream1 handles remaining waits
+            b->opt.multi_stream.ops_per_stream[0] = 1 + (nranks - 1) / 2;
+            b->opt.multi_stream.ops_per_stream[1] = (nranks - 1) - (nranks - 1) / 2;
+            b->num_ops = nranks;  // Same as original
+            printf("Rank %d: Using multi-stream algorithm\n", rank);
+            break;
+            
+        case ALG_ADAPTIVE:
+            // Adaptive: choose best algorithm based on current conditions
+            b->algorithm = select_optimal_algorithm(nranks);
+            printf("Rank %d: Using adaptive algorithm (selected: %d)\n", rank, b->algorithm);
+            // Recurse with selected algorithm
+            optimized_zero_cta_barrier_init(b, rank, nranks, b->algorithm);
+            return;
+    }
+
+    // Pre-build batch parameters (optimized version)
+    int op = 0;
+    
+    // Op 0: Write my arrival flag (optimized signal)
+    b->params[op].operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
+    b->params[op].writeValue.address = b->my_flag;
+    b->params[op].writeValue.value = generate_optimized_signal(0, rank, nranks);
+    b->params[op].writeValue.flags = 0;
+    op++;
+
+    // Build wait operations based on algorithm
+    switch (algorithm) {
+        case ALG_ORIGINAL_FULL_WAIT:
+            // Original: wait for all peers
+            for (int r = 0; r < nranks; r++) {
+                if (r == rank) continue;
+                b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+                b->params[op].waitValue.address = b->peer_flags[r];
+                b->params[op].waitValue.value = generate_optimized_signal(0, rank, nranks);
+                b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
+                op++;
+            }
+            break;
+            
+        case ALG_TREE_BASED_WAIT:
+            // Tree-based: wait only for tree partners
+            for (int i = 0; i < b->opt.tree.num_wait_partners; i++) {
+                if (b->opt.tree.wait_partners[i] != -1) {
+                    b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+                    b->params[op].waitValue.address = b->peer_flags[b->opt.tree.wait_partners[i]];
+                    b->params[op].waitValue.value = generate_optimized_signal(0, rank, nranks);
+                    b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
+                    op++;
+                }
+            }
+            break;
+            
+        case ALG_DISSEMINATION_WAIT:
+            // Dissemination: wait for round partners
+            for (int r = 0; r < b->opt.dissem.num_rounds; r++) {
+                for (int p = 0; p < 2; p++) {
+                    if (b->opt.dissem.round_partners[r][p] != rank) {
+                        b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+                        b->params[op].waitValue.address = b->peer_flags[b->opt.dissem.round_partners[r][p]];
+                        b->params[op].waitValue.value = generate_optimized_signal(0, rank, nranks);
+                        b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
+                        op++;
+                    }
+                }
+            }
+            break;
+            
+        case ALG_STAGED_ACCESS:
+            // Staged access: wait for staged partners
+            for (int s = 0; s < b->opt.staged.num_stages; s++) {
+                int stage_size = (s == 0) ? (nranks / 2) : (nranks - 1 - nranks / 2);
+                for (int i = 0; i < stage_size; i++) {
+                    if (b->opt.staged.stage_partners[s][i] != rank) {
+                        b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+                        b->params[op].waitValue.address = b->peer_flags[b->opt.staged.stage_partners[s][i]];
+                        b->params[op].waitValue.value = generate_optimized_signal(0, rank, nranks);
+                        b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
+                        op++;
+                    }
+                }
+            }
+            break;
+            
+        case ALG_MULTI_STREAM:
+            // Multi-stream: same as original but split across streams
+            for (int r = 0; r < nranks; r++) {
+                if (r == rank) continue;
+                b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+                b->params[op].waitValue.address = b->peer_flags[r];
+                b->params[op].waitValue.value = generate_optimized_signal(0, rank, nranks);
+                b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
+                op++;
+            }
+            break;
+            
+        default:
+            break;
+    }
+
+    // Allocate performance tracking arrays
+    b->barrier_times = (uint64_t*)malloc(1000 * sizeof(uint64_t));  // Assume max 1000 iterations
+    b->wait_times = (uint64_t*)malloc(1000 * sizeof(uint64_t));
+}
+
+// Optimized barrier execution with retry mechanism
+void optimized_zero_cta_barrier_exec(OptimizedZeroCTABarrier* b, CUstream stream) {
+    b->seq_num++;
+    uint32_t signal_value = generate_optimized_signal(b->seq_num, b->rank, b->nranks);
+    
+    // Update signal values in all operations
+    b->params[0].writeValue.value = signal_value;
+    for (int i = 1; i < b->num_ops; i++) {
+        b->params[i].waitValue.value = signal_value;
+    }
+    
+    // Execute with retry mechanism
+    int retry_count = 0;
+    CUresult result;
+    
+    while (retry_count < MAX_RETRIES) {
+        uint64_t start_time = get_time_us();
+        
+        if (b->algorithm == ALG_MULTI_STREAM) {
+            // Multi-stream execution
+            int op_start = 0;
+            for (int s = 0; s < MAX_STREAMS; s++) {
+                if (b->opt.multi_stream.ops_per_stream[s] > 0) {
+                    result = cuStreamBatchMemOp(b->opt.multi_stream.streams[s], 
+                                               b->opt.multi_stream.ops_per_stream[s], 
+                                               &b->params[op_start], 0);
+                    if (result != CUDA_SUCCESS) break;
+                    op_start += b->opt.multi_stream.ops_per_stream[s];
+                }
+            }
+            
+            // Synchronize all streams
+            if (result == CUDA_SUCCESS) {
+                for (int s = 0; s < MAX_STREAMS; s++) {
+                    if (b->opt.multi_stream.ops_per_stream[s] > 0) {
+                        cudaStreamSynchronize((cudaStream_t)b->opt.multi_stream.streams[s]);
+                    }
+                }
+            }
+        } else {
+            // Single-stream execution
+            result = cuStreamBatchMemOp(stream, b->num_ops, b->params, 0);
+        }
+        
+        if (result == CUDA_SUCCESS) {
+            uint64_t end_time = get_time_us();
+            b->barrier_times[b->current_iteration] = end_time - start_time;
+            b->wait_times[b->current_iteration] = end_time - start_time;  // Simplified
+            b->current_iteration++;
+            break;
+        }
+        
+        retry_count++;
+        if (retry_count < MAX_RETRIES) {
+            // Exponential backoff
+            usleep(1000 * (1 << retry_count));
+        }
+    }
+    
+    if (result != CUDA_SUCCESS) {
+        const char* errStr;
+        cuGetErrorString(result, &errStr);
+        fprintf(stderr, "Rank %d: Barrier execution failed after %d retries: %s\n", 
+                b->rank, MAX_RETRIES, errStr);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+}
+
+// Cleanup resources
+void optimized_zero_cta_barrier_destroy(OptimizedZeroCTABarrier* b) {
+    // Cleanup algorithm-specific resources
+    switch (b->algorithm) {
+        case ALG_TREE_BASED_WAIT:
+            free(b->opt.tree.wait_partners);
+            break;
+            
+        case ALG_DISSEMINATION_WAIT:
+            for (int r = 0; r < b->opt.dissem.num_rounds; r++) {
+                free(b->opt.dissem.round_partners[r]);
+            }
+            free(b->opt.dissem.round_partners);
+            break;
+            
+        case ALG_STAGED_ACCESS:
+            for (int s = 0; s < b->opt.staged.num_stages; s++) {
+                free(b->opt.staged.stage_partners[s]);
+            }
+            free(b->opt.staged.stage_partners);
+            break;
+            
+        case ALG_MULTI_STREAM:
+            for (int s = 0; s < MAX_STREAMS; s++) {
+                if (b->opt.multi_stream.ops_per_stream[s] > 0) {
+                    cuStreamDestroy(b->opt.multi_stream.streams[s]);
+                }
+            }
+            break;
+            
+        default:
+            break;
+    }
+    
+    // Cleanup core resources (same as original)
+    for (int i = 0; i < b->nranks; i++) {
+        if (i != b->rank) {
+            cudaIpcCloseMemHandle((void*)b->peer_flags[i]);
+        }
+    }
+    cudaFree((void*)b->my_flag);
+    
+    // Cleanup performance tracking
+    free(b->barrier_times);
+    free(b->wait_times);
+}
+
+// ============================================================
+// Performance Analysis Functions
+// ============================================================
+
+void analyze_performance(OptimizedZeroCTABarrier* b, int num_iters) {
+    double sum = 0, min_time = 1e9, max_time = 0;
+    
+    for (int i = 0; i < num_iters; i++) {
+        double time_us = b->barrier_times[i];
+        sum += time_us;
+        if (time_us < min_time) min_time = time_us;
+        if (time_us > max_time) max_time = time_us;
+    }
+    
+    double avg = sum / num_iters;
+    
+    // Calculate percentiles
+    double* sorted_times = (double*)malloc(num_iters * sizeof(double));
+    memcpy(sorted_times, b->barrier_times, num_iters * sizeof(double));
+    
+    // Simple bubble sort (for small num_iters)
+    for (int i = 0; i < num_iters - 1; i++) {
+        for (int j = i + 1; j < num_iters; j++) {
+            if (sorted_times[i] > sorted_times[j]) {
+                double temp = sorted_times[i];
+                sorted_times[i] = sorted_times[j];
+                sorted_times[j] = temp;
+            }
+        }
+    }
+    
+    double p50 = sorted_times[num_iters / 2];
+    double p99 = sorted_times[(int)(num_iters * 0.99)];
+    
+    printf("Rank %d Performance (Algorithm %d): avg=%.2f us, min=%.2f us, max=%.2f us, p50=%.2f us, p99=%.2f us\n",
+           b->rank, b->algorithm, avg, min_time, max_time, p50, p99);
+    
+    free(sorted_times);
+}
+
+// ============================================================
+// Main Function
+// ============================================================
+
+int main(int argc, char* argv[]) {
+    int rank, size;
+    int num_iters = 100;
+    int warmup = 10;
+    int algorithm = ALG_ADAPTIVE;  // Default to adaptive selection
+    
+    MPI_Init(&argc, &argv);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    
+    if (argc > 1) num_iters = atoi(argv[1]);
+    if (argc > 2) algorithm = atoi(argv[2]);
+    
+    // Validate algorithm selection
+    if (algorithm < 0 || algorithm > ALG_ADAPTIVE) {
+        if (rank == 0) {
+            printf("Invalid algorithm: %d. Available algorithms:\n", algorithm);
+            printf("0: Original Full Wait\n");
+            printf("1: Tree-Based Wait\n");
+            printf("2: Dissemination Wait\n");
+            printf("3: Staged Access\n");
+            printf("4: Multi-Stream\n");
+            printf("5: Adaptive (auto-select)\n");
+        }
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    
+    // Init CUDA
+    int device_count;
+    cudaGetDeviceCount(&device_count);
+    int dev = rank % device_count;
+    CHECK_CUDA(cudaSetDevice(dev));
+    
+    // Init CUDA Driver API
+    CHECK_CU(cuInit(0));
+    
+    if (rank == 0) {
+        printf("Optimized Zero-CTA Barrier Test\n");
+        printf("Ranks: %d, Iterations: %d, Algorithm: %d\n", size, num_iters, algorithm);
+        printf("========================================\n");
+    }
+    
+    // Create main stream
+    cudaStream_t cuda_stream;
+    CHECK_CUDA(cudaStreamCreate(&cuda_stream));
+    CUstream stream = (CUstream)cuda_stream;
+    
+    // Initialize optimized barrier
+    OptimizedZeroCTABarrier barrier;
+    optimized_zero_cta_barrier_init(&barrier, rank, size, algorithm);
+    
+    // Timing events
+    cudaEvent_t* ev_start = (cudaEvent_t*)malloc(num_iters * sizeof(cudaEvent_t));
+    cudaEvent_t* ev_end   = (cudaEvent_t*)malloc(num_iters * sizeof(cudaEvent_t));
+    for (int i = 0; i < num_iters; i++) {
+        CHECK_CUDA(cudaEventCreate(&ev_start[i]));
+        CHECK_CUDA(cudaEventCreate(&ev_end[i]));
+    }
+    
+    // Sync before test
+    MPI_Barrier(MPI_COMM_WORLD);
+    
+    // Warm-up
+    for (int i = 0; i < warmup; i++) {
+        optimized_zero_cta_barrier_exec(&barrier, stream);
+        CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
+    }
+    MPI_Barrier(MPI_COMM_WORLD);
+    
+    // Main test loop
+    double* latencies = (double*)malloc(num_iters * sizeof(double));
+    
+    for (int iter = 0; iter < num_iters; iter++) {
+        CHECK_CUDA(cudaEventRecord(ev_start[iter], cuda_stream));
+        
+        optimized_zero_cta_barrier_exec(&barrier, stream);
+        
+        CHECK_CUDA(cudaEventRecord(ev_end[iter], cuda_stream));
+        CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
+        
+        // Calculate latency for this iteration
+        float ms;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, ev_start[iter], ev_end[iter]));
+        latencies[iter] = ms * 1000.0;  // Convert to microseconds
+    }
+    
+    // Individual performance analysis
+    analyze_performance(&barrier, num_iters);
+    
+    // Global statistics
+    MPI_Barrier(MPI_COMM_WORLD);
+    
+    double local_avg = 0;
+    for (int i = 0; i < num_iters; i++) {
+        local_avg += latencies[i];
+    }
+    local_avg /= num_iters;
+    
+    double* all_avg = NULL;
+    if (rank == 0) all_avg = (double*)malloc(size * sizeof(double));
+    MPI_Gather(&local_avg, 1, MPI_DOUBLE, all_avg, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    
+    if (rank == 0) {
+        double global_avg = 0;
+        for (int i = 0; i < size; i++) {
+            global_avg += all_avg[i];
+        }
+        global_avg /= size;
+        
+        printf("========================================\n");
+        printf("Global Average Latency: %.2f us\n", global_avg);
+        printf("Algorithm: %d, Scale: %d ranks\n", algorithm, size);
+        printf("========================================\n");
+        
+        free(all_avg);
+    }
+    
+    // Cleanup
+    optimized_zero_cta_barrier_destroy(&barrier);
+    for (int i = 0; i < num_iters; i++) {
+        cudaEventDestroy(ev_start[i]);
+        cudaEventDestroy(ev_end[i]);
+    }
+    free(ev_start);
+    free(ev_end);
+    free(latencies);
+    cudaStreamDestroy(cuda_stream);
+    
+    MPI_Finalize();
+    return 0;
+}
