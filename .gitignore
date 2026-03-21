@@ -1,2 +1,2 @@
-./gpu_barrier_test
-log/*.log
+*/**/gpu_barrier_test
+*/**/*.log
