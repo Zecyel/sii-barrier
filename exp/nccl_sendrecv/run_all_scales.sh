@@ -2,7 +2,7 @@
 # Run all NCCL send/recv barrier algorithms at all scales (N=2..8)
 # Usage: ./run_all_scales.sh [iters]
 
-ITERS=${1:-100}
+ITERS=${1:-20}
 BINARY=./gpu_barrier_test
 ALGOS="centralized tree dissemination butterfly tournament mcs allreduce"
 TIMESTAMP=$(date +%Y%m%d-%H_%M)
