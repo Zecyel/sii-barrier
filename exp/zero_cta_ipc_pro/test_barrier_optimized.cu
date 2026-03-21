@@ -239,8 +239,12 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
             b->opt.staged.num_stages = 2;  // 2 stages for better pipelining
             b->opt.staged.stage_partners = (int**)malloc(b->opt.staged.num_stages * sizeof(int*));
             
+            // Define stage sizes outside the switch to avoid initialization warnings
+            int stage1_size, stage2_size;
+            stage1_size = nranks / 2;
+            stage2_size = nranks - 1 - stage1_size;
+            
             // Stage 1: nearest neighbors
-            int stage1_size = nranks / 2;
             b->opt.staged.stage_partners[0] = (int*)malloc(stage1_size * sizeof(int));
             for (int i = 0; i < stage1_size; i++) {
                 int partner = (rank + i + 1) % nranks;
@@ -250,7 +254,6 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
             }
             
             // Stage 2: remaining partners
-            int stage2_size = nranks - 1 - stage1_size;
             b->opt.staged.stage_partners[1] = (int*)malloc(stage2_size * sizeof(int));
             for (int i = 0; i < stage2_size; i++) {
                 int partner = (rank + stage1_size + i + 1) % nranks;
@@ -581,7 +584,7 @@ int main(int argc, char* argv[]) {
     
     // Initialize optimized barrier
     OptimizedZeroCTABarrier barrier;
-    optimized_zero_cta_barrier_init(&barrier, rank, size, algorithm);
+    optimized_zero_cta_barrier_init(&barrier, rank, size, (enum OptimizedAlgorithm)algorithm);
     
     // Timing events
     cudaEvent_t* ev_start = (cudaEvent_t*)malloc(num_iters * sizeof(cudaEvent_t));
