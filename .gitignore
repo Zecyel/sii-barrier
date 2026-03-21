@@ -1,2 +1,4 @@
 */**/gpu_barrier_test
-*/**/*.log
+*.log
+*.log.detail
+*.csv
