@@ -85,21 +85,23 @@ void* gpu_thread_func(void* arg) {
 
     // ===== Main test =====
     uint32_t base_seq = g_warmup;
+
+    pthread_barrier_wait(&thread_barrier);  // sync once before test starts
+
     for (int iter = 0; iter < g_num_iters; iter++) {
         uint32_t seq = base_seq + iter + 1;
         g->params[0].writeValue.value = seq;
         for (int i = 1; i < g->num_ops; i++)
             g->params[i].waitValue.value = seq;
 
-        pthread_barrier_wait(&thread_barrier);  // all threads launch together
-
+        // No CPU sync between iterations — GPU WAIT_VALUE_GEQ handles correctness
         CHECK_CUDA(cudaEventRecord(g->ev_start[iter], g->cuda_stream));
         CHECK_CU(cuStreamBatchMemOp(g->stream, g->num_ops, g->params, 0));
         CHECK_CUDA(cudaEventRecord(g->ev_end[iter], g->cuda_stream));
-        CHECK_CUDA(cudaStreamSynchronize(g->cuda_stream));
-
-        pthread_barrier_wait(&thread_barrier);  // sync before next iteration
     }
+
+    // Sync GPU after all iterations
+    CHECK_CUDA(cudaStreamSynchronize(g->cuda_stream));
 
     // ===== Collect stats =====
     double sum = 0, mn = 1e9, mx = 0;
