@@ -145,20 +145,21 @@ void hier_barrier_exec(HierarchicalBarrier* b, CUstream stream) {
         // GPU-side dependency: barrier stream waits for Phase 2 to complete on nccl_stream
         CHECK_CUDA(cudaEventRecord(b->phase2_done_event, b->nccl_stream));
         CHECK_CUDA(cudaStreamWaitEvent((cudaStream_t)stream, b->phase2_done_event, 0));
-    }
 
-    // ===== Phase 3: Intra-node release (Zero-CTA) =====
-    if (b->is_representative) {
-        b->inter_seq++;
-        for (int i = 0; i < b->phase3_ops; i++)
-            b->phase3_params[i].writeValue.value = b->inter_seq;
-        CHECK_CU(cuStreamBatchMemOp(stream, b->phase3_ops, b->phase3_params, 0));
-    } else {
-        // Non-representative: wait for release from representative
-        b->inter_seq++;
-        b->phase3_params[0].waitValue.value = b->inter_seq;
-        CHECK_CU(cuStreamBatchMemOp(stream, b->phase3_ops, b->phase3_params, 0));
+        // ===== Phase 3: Intra-node release (Zero-CTA) =====
+        // Only needed for multi-node: notify non-representative GPUs that Phase 2 is done
+        if (b->is_representative) {
+            b->inter_seq++;
+            for (int i = 0; i < b->phase3_ops; i++)
+                b->phase3_params[i].writeValue.value = b->inter_seq;
+            CHECK_CU(cuStreamBatchMemOp(stream, b->phase3_ops, b->phase3_params, 0));
+        } else {
+            b->inter_seq++;
+            b->phase3_params[0].waitValue.value = b->inter_seq;
+            CHECK_CU(cuStreamBatchMemOp(stream, b->phase3_ops, b->phase3_params, 0));
+        }
     }
+    // Single-node: Phase 1 alone is a complete barrier, no Phase 3 needed
 }
 
 // ============================================================
