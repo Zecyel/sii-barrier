@@ -105,6 +105,10 @@ struct HierarchicalBarrier {
     void* nccl_recv_buf;
 
     uint32_t inter_seq;
+
+    // GPU-side event for stream dependency (avoid cudaStreamSynchronize)
+    cudaEvent_t phase1_done_event;
+    cudaEvent_t phase2_done_event;
 };
 
 void hier_barrier_exec(HierarchicalBarrier* b, CUstream stream) {
@@ -115,12 +119,12 @@ void hier_barrier_exec(HierarchicalBarrier* b, CUstream stream) {
         b->phase1_params[i].waitValue.value = b->intra_seq;
     CHECK_CU(cuStreamBatchMemOp(stream, b->phase1_ops, b->phase1_params, 0));
 
-    // Need to sync stream before NCCL (NCCL needs the intra-node barrier to be done)
-    if (b->is_representative) {
-        cudaStreamSynchronize((cudaStream_t)stream);
+    if (b->num_nodes > 1 && b->is_representative) {
+        // GPU-side dependency: nccl_stream waits for Phase 1 to complete on barrier stream
+        CHECK_CUDA(cudaEventRecord(b->phase1_done_event, (cudaStream_t)stream));
+        CHECK_CUDA(cudaStreamWaitEvent(b->nccl_stream, b->phase1_done_event, 0));
 
         // ===== Phase 2: Inter-node NCCL barrier (only representatives) =====
-        // Dissemination barrier among representatives using global NCCL comm
         int num_nodes = b->num_nodes;
         int rounds = (int)ceil(log2((double)num_nodes));
         int my_node = b->node_id;
@@ -129,20 +133,22 @@ void hier_barrier_exec(HierarchicalBarrier* b, CUstream stream) {
             int dist = 1 << r;
             int dest_node = (my_node + dist) % num_nodes;
             int src_node  = (my_node - dist + num_nodes) % num_nodes;
-            int dest_rank = dest_node * b->local_size;  // representative of dest node
-            int src_rank  = src_node * b->local_size;    // representative of src node
+            int dest_rank = dest_node * b->local_size;
+            int src_rank  = src_node * b->local_size;
 
             ncclGroupStart();
             ncclSend(b->nccl_send_buf, 1, ncclInt8, dest_rank, b->nccl_comm, b->nccl_stream);
             ncclRecv(b->nccl_recv_buf, 1, ncclInt8, src_rank,  b->nccl_comm, b->nccl_stream);
             ncclGroupEnd();
-            cudaStreamSynchronize(b->nccl_stream);
         }
+
+        // GPU-side dependency: barrier stream waits for Phase 2 to complete on nccl_stream
+        CHECK_CUDA(cudaEventRecord(b->phase2_done_event, b->nccl_stream));
+        CHECK_CUDA(cudaStreamWaitEvent((cudaStream_t)stream, b->phase2_done_event, 0));
     }
 
     // ===== Phase 3: Intra-node release (Zero-CTA) =====
     if (b->is_representative) {
-        // Representative: write release flag for all local peers
         b->inter_seq++;
         for (int i = 0; i < b->phase3_ops; i++)
             b->phase3_params[i].writeValue.value = b->inter_seq;
@@ -259,6 +265,8 @@ int main(int argc, char* argv[]) {
     CHECK_CUDA(cudaStreamCreate(&barrier.nccl_stream));
     CHECK_CUDA(cudaMalloc(&barrier.nccl_send_buf, sizeof(int)));
     CHECK_CUDA(cudaMalloc(&barrier.nccl_recv_buf, sizeof(int)));
+    CHECK_CUDA(cudaEventCreateWithFlags(&barrier.phase1_done_event, cudaEventDisableTiming));
+    CHECK_CUDA(cudaEventCreateWithFlags(&barrier.phase2_done_event, cudaEventDisableTiming));
 
     // Open IPC handles for local peers
     for (int i = 0; i < local_size; i++) {
