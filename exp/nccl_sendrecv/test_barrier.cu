@@ -15,6 +15,8 @@ enum BarrierAlgo {
     ALGO_TREE,
     ALGO_DISSEMINATION,
     ALGO_BUTTERFLY,
+    ALGO_TOURNAMENT,
+    ALGO_MCS,
     ALGO_ALLREDUCE,
     ALGO_COUNT
 };
@@ -24,6 +26,8 @@ const char* algo_names[] = {
     "tree",
     "dissemination",
     "butterfly",
+    "tournament",
+    "mcs",
     "allreduce"
 };
 
@@ -189,7 +193,144 @@ int nccl_barrier_butterfly(int rank, int nranks, ncclComm_t comm,
 }
 
 // ============================================================
-// Algorithm 5: NCCL AllReduce Baseline
+// Algorithm 5: Tournament Barrier
+// Simulates elimination tournament.
+// Fan-in: round r, loser (rank with bit r set) sends to winner (bit r cleared)
+// Fan-out: reverse, winner sends release to loser
+// Messages: 2(N-1), Rounds: 2*log2(N)
+// Requires N = power of 2
+// ============================================================
+int nccl_barrier_tournament(int rank, int nranks, ncclComm_t comm,
+                            cudaStream_t stream, void* send_buf, void* recv_buf) {
+    int msg_count = 0;
+    int rounds = (int)(log2((double)nranks));
+
+    // Fan-in: losers send to winners, bottom-up
+    int exit_round = rounds;  // track where this rank "lost"
+    for (int r = 0; r < rounds; r++) {
+        int mask = 1 << r;
+        if ((rank & mask) != 0) {
+            // Loser: send to winner and exit fan-in
+            int winner = rank & ~mask;
+            ncclGroupStart();
+            ncclSend(send_buf, 1, ncclInt8, winner, comm, stream);
+            ncclGroupEnd();
+            cudaStreamSynchronize(stream);
+            msg_count++;
+            exit_round = r;
+            break;
+        } else {
+            // Winner: receive from loser (if loser exists)
+            int loser = rank | mask;
+            if (loser < nranks) {
+                ncclGroupStart();
+                ncclRecv(recv_buf, 1, ncclInt8, loser, comm, stream);
+                ncclGroupEnd();
+                cudaStreamSynchronize(stream);
+                msg_count++;
+            }
+        }
+    }
+
+    // Fan-out: winners send release to losers, top-down
+    // Start from the round where this rank exited (or top for rank 0)
+    for (int r = exit_round - 1; r >= 0; r--) {
+        int mask = 1 << r;
+        if ((rank & mask) != 0) {
+            // Loser: receive release from winner
+            int winner = rank & ~mask;
+            ncclGroupStart();
+            ncclRecv(recv_buf, 1, ncclInt8, winner, comm, stream);
+            ncclGroupEnd();
+            cudaStreamSynchronize(stream);
+            msg_count++;
+            // After receiving, continue to release own losers at lower rounds
+        } else {
+            // Winner: send release to loser
+            int loser = rank | mask;
+            if (loser < nranks) {
+                ncclGroupStart();
+                ncclSend(send_buf, 1, ncclInt8, loser, comm, stream);
+                ncclGroupEnd();
+                cudaStreamSynchronize(stream);
+                msg_count++;
+            }
+        }
+    }
+
+    return msg_count;
+}
+
+// ============================================================
+// Algorithm 6: MCS Tree Barrier (Mellor-Crummey & Scott, 1991)
+// Arrive phase: 4-ary tree fan-in (depth = ceil(log4(N)))
+//   parent(i) = (i-1)/4, children(i) = {4i+1, 4i+2, 4i+3, 4i+4}
+// Release phase: binary tree fan-out (depth = ceil(log2(N)))
+//   parent(i) = (i-1)/2, children(i) = {2i+1, 2i+2}
+// Messages: 2(N-1), Works for any N
+// ============================================================
+int nccl_barrier_mcs(int rank, int nranks, ncclComm_t comm,
+                     cudaStream_t stream, void* send_buf, void* recv_buf) {
+    int msg_count = 0;
+
+    // ---- Arrive phase: 4-ary tree fan-in ----
+    // Receive from up to 4 children
+    int first_child_4 = 4 * rank + 1;
+    int num_children_4 = 0;
+    for (int c = 0; c < 4; c++) {
+        if (first_child_4 + c < nranks) num_children_4++;
+    }
+    if (num_children_4 > 0) {
+        ncclGroupStart();
+        for (int c = 0; c < num_children_4; c++) {
+            ncclRecv(recv_buf, 1, ncclInt8, first_child_4 + c, comm, stream);
+            msg_count++;
+        }
+        ncclGroupEnd();
+        cudaStreamSynchronize(stream);
+    }
+    // Send to parent (if not root)
+    if (rank > 0) {
+        int parent_4 = (rank - 1) / 4;
+        ncclGroupStart();
+        ncclSend(send_buf, 1, ncclInt8, parent_4, comm, stream);
+        ncclGroupEnd();
+        cudaStreamSynchronize(stream);
+        msg_count++;
+    }
+
+    // ---- Release phase: binary tree fan-out ----
+    // Receive from parent (if not root)
+    if (rank > 0) {
+        int parent_2 = (rank - 1) / 2;
+        ncclGroupStart();
+        ncclRecv(recv_buf, 1, ncclInt8, parent_2, comm, stream);
+        ncclGroupEnd();
+        cudaStreamSynchronize(stream);
+        msg_count++;
+    }
+    // Send to up to 2 children
+    int left_2 = 2 * rank + 1;
+    int right_2 = 2 * rank + 2;
+    int has_left = (left_2 < nranks);
+    int has_right = (right_2 < nranks);
+    if (has_left) {
+        ncclGroupStart();
+        ncclSend(send_buf, 1, ncclInt8, left_2, comm, stream);
+        msg_count++;
+        if (has_right) {
+            ncclSend(send_buf, 1, ncclInt8, right_2, comm, stream);
+            msg_count++;
+        }
+        ncclGroupEnd();
+        cudaStreamSynchronize(stream);
+    }
+
+    return msg_count;
+}
+
+// ============================================================
+// Algorithm 7: NCCL AllReduce Baseline
 // Use ncclAllReduce as barrier (standard practice: zero-byte or 1-int reduce)
 // Messages: internal to NCCL (ring/tree), Rounds: internal
 // ============================================================
@@ -210,6 +351,8 @@ barrier_fn_t barrier_funcs[] = {
     nccl_barrier_tree,
     nccl_barrier_dissemination,
     nccl_barrier_butterfly,
+    nccl_barrier_tournament,
+    nccl_barrier_mcs,
     nccl_barrier_allreduce
 };
 
@@ -231,6 +374,37 @@ int theoretical_msg_count(BarrierAlgo algo, int rank, int nranks) {
             return 2 * (int)ceil(log2((double)nranks));
         case ALGO_BUTTERFLY:
             return 2 * (int)(log2((double)nranks));
+        case ALGO_TOURNAMENT: {
+            // Each non-root rank: 1 send (fan-in) + 1 recv (fan-out) = 2
+            // Root (rank 0): log2(N) recvs (fan-in) + log2(N) sends (fan-out)
+            // Others vary by level, but total across all ranks = 2(N-1)
+            int cnt = 0;
+            int rounds = (int)(log2((double)nranks));
+            for (int r = 0; r < rounds; r++) {
+                int mask = 1 << r;
+                if ((rank & mask) != 0) {
+                    cnt += 2;  // send in fan-in + recv in fan-out
+                    break;
+                } else {
+                    int loser = rank | mask;
+                    if (loser < nranks) cnt += 2;  // recv in fan-in + send in fan-out
+                }
+            }
+            return cnt;
+        }
+        case ALGO_MCS: {
+            int cnt = 0;
+            // 4-ary arrive: recv from children + send to parent
+            int first_child_4 = 4 * rank + 1;
+            for (int c = 0; c < 4; c++)
+                if (first_child_4 + c < nranks) cnt++;
+            if (rank > 0) cnt++;  // send to parent
+            // Binary release: recv from parent + send to children
+            if (rank > 0) cnt++;  // recv from parent
+            if (2 * rank + 1 < nranks) cnt++;
+            if (2 * rank + 2 < nranks) cnt++;
+            return cnt;
+        }
         case ALGO_ALLREDUCE:
             return 0;  // internal
         default: return 0;
@@ -244,6 +418,8 @@ int theoretical_total_msgs(BarrierAlgo algo, int nranks) {
         case ALGO_TREE:         return 2 * (nranks - 1);
         case ALGO_DISSEMINATION: return 2 * nranks * (int)ceil(log2((double)nranks));
         case ALGO_BUTTERFLY:    return 2 * nranks * (int)(log2((double)nranks));
+        case ALGO_TOURNAMENT:   return 2 * (nranks - 1);
+        case ALGO_MCS:          return 2 * (nranks - 1);
         case ALGO_ALLREDUCE:    return 0;
         default: return 0;
     }
@@ -276,7 +452,7 @@ int main(int argc, char* argv[]) {
         if (!found) {
             if (rank == 0) {
                 fprintf(stderr, "Unknown algorithm: %s\n", argv[1]);
-                fprintf(stderr, "Available: centralized, tree, dissemination, butterfly, allreduce\n");
+                fprintf(stderr, "Available: centralized, tree, dissemination, butterfly, tournament, mcs, allreduce\n");
             }
             MPI_Finalize();
             return 1;
@@ -284,11 +460,12 @@ int main(int argc, char* argv[]) {
     }
     if (argc > 2) num_iters = atoi(argv[2]);
 
-    // Butterfly requires power of 2
-    if (algo == ALGO_BUTTERFLY) {
+    // Butterfly and tournament require power of 2
+    if (algo == ALGO_BUTTERFLY || algo == ALGO_TOURNAMENT) {
         if ((size & (size - 1)) != 0) {
             if (rank == 0)
-                fprintf(stderr, "Error: butterfly requires N to be a power of 2 (got %d)\n", size);
+                fprintf(stderr, "Error: %s requires N to be a power of 2 (got %d)\n",
+                        algo_names[algo], size);
             MPI_Finalize();
             return 1;
         }
@@ -421,7 +598,10 @@ int main(int argc, char* argv[]) {
                algo == ALGO_CENTRALIZED ? 2 :
                algo == ALGO_TREE ? 2 * (int)ceil(log2((double)size)) :
                algo == ALGO_DISSEMINATION ? (int)ceil(log2((double)size)) :
-               algo == ALGO_BUTTERFLY ? (int)(log2((double)size)) : -1);
+               algo == ALGO_BUTTERFLY ? (int)(log2((double)size)) :
+               algo == ALGO_TOURNAMENT ? 2 * (int)(log2((double)size)) :
+               algo == ALGO_MCS ? (int)ceil(log2((double)size)/log2(4.0))
+                                  + (int)ceil(log2((double)size)) : -1);
         printf("Total msgs/barrier (all ranks): %d (theoretical: %d)\n",
                total_msgs / num_iters * size,  // approximate (root's count * size not exact for asymmetric)
                theoretical_total_msgs(algo, size));

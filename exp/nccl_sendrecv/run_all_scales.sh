@@ -4,7 +4,7 @@
 
 ITERS=${1:-100}
 BINARY=./gpu_barrier_test
-ALGOS="centralized tree dissemination butterfly allreduce"
+ALGOS="centralized tree dissemination butterfly tournament mcs allreduce"
 TIMESTAMP=$(date +%Y%m%d-%H_%M)
 CSV_FILE="results.csv"
 LOG_FILE="${TIMESTAMP}.log"
@@ -32,8 +32,8 @@ printf "%-15s %4s %10s %10s %10s %10s %10s %8s\n" \
 
 for np in 2 3 4 5 6 7 8; do
     for algo in $ALGOS; do
-        # Butterfly requires power of 2
-        if [ "$algo" = "butterfly" ]; then
+        # Butterfly and tournament require power of 2
+        if [ "$algo" = "butterfly" ] || [ "$algo" = "tournament" ]; then
             case $np in
                 2|4|8) ;;
                 *) continue ;;
