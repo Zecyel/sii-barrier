@@ -2,7 +2,7 @@
 # Based on original zero_cta_ipc with targeted optimizations
 
 NVCC = nvcc
-MPIFLAGS = -lmpi -L/usr/lib/x86_64-linux-gnu/openmpi/lib -I/usr/lib/x86_64-linux-gnu/openmpi/include
+MPIFLAGS = -lmpi -L/usr/local/mpi/lib -I/usr/localmpi//include
 CUDAFLAGS = -lcuda
 WFLAGS = -Wno-deprecated-gpu-targets
 OPTFLAGS = -O3 -std=c++11
