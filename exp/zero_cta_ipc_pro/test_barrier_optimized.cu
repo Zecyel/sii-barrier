@@ -200,23 +200,38 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
             break;
             
         case ALG_TREE_BASED_WAIT:
-            // Tree-based: only wait for tree partners
+            // Tree-based: use binary tree barrier algorithm
             b->opt.tree.tree_depth = ceil_log2(nranks);
-            b->opt.tree.num_wait_partners = b->opt.tree.tree_depth;
+            
+            // For binary tree barrier, each process waits for its parent and children
+            // We need to calculate tree structure
+            int parent = (rank == 0) ? -1 : (rank - 1) / 2;
+            int left_child = 2 * rank + 1;
+            int right_child = 2 * rank + 2;
+            
+            // Count valid partners
+            b->opt.tree.num_wait_partners = 0;
+            if (parent >= 0 && parent < nranks) b->opt.tree.num_wait_partners++;
+            if (left_child < nranks) b->opt.tree.num_wait_partners++;
+            if (right_child < nranks) b->opt.tree.num_wait_partners++;
+            
             b->opt.tree.wait_partners = (int*)malloc(b->opt.tree.num_wait_partners * sizeof(int));
             
-            // Build binary tree partners
-            for (int level = 0; level < b->opt.tree.tree_depth; level++) {
-                int partner = rank ^ (1 << level);
-                if (partner < nranks) {
-                    b->opt.tree.wait_partners[level] = partner;
-                } else {
-                    b->opt.tree.wait_partners[level] = -1;  // No partner at this level
-                }
+            int partner_idx = 0;
+            if (parent >= 0 && parent < nranks) {
+                b->opt.tree.wait_partners[partner_idx++] = parent;
             }
+            if (left_child < nranks) {
+                b->opt.tree.wait_partners[partner_idx++] = left_child;
+            }
+            if (right_child < nranks) {
+                b->opt.tree.wait_partners[partner_idx++] = right_child;
+            }
+            
             b->num_ops = 1 + b->opt.tree.num_wait_partners;  // 1 write + tree waits
-            printf("Rank %d: Using tree-based algorithm (depth=%d, partners=%d)\n", 
-                   rank, b->opt.tree.tree_depth, b->opt.tree.num_wait_partners);
+            printf("Rank %d: Using tree-based algorithm (depth=%d, partners=%d: parent=%d, left=%d, right=%d)\n", 
+                   rank, b->opt.tree.tree_depth, b->opt.tree.num_wait_partners,
+                   parent, left_child, right_child);
             break;
             
         case ALG_DISSEMINATION_WAIT:
@@ -381,6 +396,12 @@ void optimized_zero_cta_barrier_exec(OptimizedZeroCTABarrier* b, CUstream stream
     b->seq_num++;
     uint32_t signal_value = generate_optimized_signal(b->seq_num, b->rank, b->nranks);
     
+    // Debug: print current iteration info
+    if (b->current_iteration < 5) {  // Only print first few iterations for debugging
+        printf("Rank %d: Barrier iteration %d, signal=0x%08x, num_ops=%d\n", 
+               b->rank, b->current_iteration, signal_value, b->num_ops);
+    }
+    
     // Update signal values in all operations
     b->params[0].writeValue.value = signal_value;
     for (int i = 1; i < b->num_ops; i++) {
@@ -424,6 +445,13 @@ void optimized_zero_cta_barrier_exec(OptimizedZeroCTABarrier* b, CUstream stream
             uint64_t end_time = get_time_us();
             b->barrier_times[b->current_iteration] = end_time - start_time;
             b->wait_times[b->current_iteration] = end_time - start_time;  // Simplified
+            
+            // Debug: print successful execution
+            if (b->current_iteration < 5) {
+                printf("Rank %d: Barrier iteration %d completed in %lu us\n", 
+                       b->rank, b->current_iteration, end_time - start_time);
+            }
+            
             b->current_iteration++;
             break;
         }
@@ -432,6 +460,9 @@ void optimized_zero_cta_barrier_exec(OptimizedZeroCTABarrier* b, CUstream stream
         if (retry_count < MAX_RETRIES) {
             // Exponential backoff
             usleep(1000 * (1 << retry_count));
+            if (b->current_iteration < 5) {
+                printf("Rank %d: Retry %d after barrier failure\n", b->rank, retry_count);
+            }
         }
     }
     
