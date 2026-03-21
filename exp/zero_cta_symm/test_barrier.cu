@@ -166,17 +166,31 @@ int main(int argc, char* argv[]) {
         CHECK_CU(cuMemCreate(&mem_handles[d], slot_size, &prop, 0));
     }
 
-    // ===== Reserve SAME VA range on all GPUs, map all slots =====
+    // ===== Map all slots ONCE (process-wide), then set access for all GPUs =====
     // VA layout: [slot0 | slot1 | ... | slotN-1]
     // slot_i backed by GPU i's physical memory
 
-    // Reserve VA once (same address used on all GPU contexts)
     CUdeviceptr sym_base = 0;
     CHECK_CU(cuMemAddressReserve(&sym_base, total_size, gran, 0, 0));
     printf("Symmetric VA base: 0x%llx, total: %zu bytes\n",
            (unsigned long long)sym_base, total_size);
 
-    // On each GPU context: map all slots and set access
+    // Map each slot once (cuMemMap is process-wide, not per-context)
+    CHECK_CUDA(cudaSetDevice(0));
+    for (int s = 0; s < nranks; s++) {
+        CHECK_CU(cuMemMap(sym_base + s * slot_size, slot_size, 0, mem_handles[s], 0));
+    }
+
+    // Grant all GPUs read/write access to the entire region
+    CUmemAccessDesc access_descs[MAX_GPUS];
+    for (int d = 0; d < nranks; d++) {
+        access_descs[d].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access_descs[d].location.id = d;
+        access_descs[d].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    }
+    CHECK_CU(cuMemSetAccess(sym_base, total_size, access_descs, nranks));
+
+    // Per-GPU setup (streams, events, batch params)
     PerGPUState* gpus = (PerGPUState*)calloc(nranks, sizeof(PerGPUState));
 
     for (int d = 0; d < nranks; d++) {
@@ -185,20 +199,6 @@ int main(int argc, char* argv[]) {
 
         CHECK_CUDA(cudaSetDevice(d));
         CHECK_CU(cuCtxGetCurrent(&gpus[d].ctx));
-
-        // Map each slot's physical memory at the correct offset
-        for (int s = 0; s < nranks; s++) {
-            CHECK_CU(cuMemMap(sym_base + s * slot_size, slot_size, 0, mem_handles[s], 0));
-        }
-
-        // Set read/write access to all slots from this GPU
-        CUmemAccessDesc access_descs[MAX_GPUS];
-        for (int s = 0; s < nranks; s++) {
-            access_descs[s].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-            access_descs[s].location.id = d;  // this GPU gets access
-            access_descs[s].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        }
-        CHECK_CU(cuMemSetAccess(sym_base, total_size, access_descs, 1));
 
         gpus[d].sym_va = sym_base;
 
@@ -214,8 +214,6 @@ int main(int argc, char* argv[]) {
         CHECK_CU(cuMemsetD32(sym_base + d * slot_size, 0, slot_size / sizeof(uint32_t)));
 
         // Build batch params
-        // Write: sym_base + rank * slot_size (first uint32 in my slot)
-        // Wait:  sym_base + peer * slot_size (first uint32 in peer's slot, via NVLink)
         int op = 0;
         gpus[d].params[op].operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
         gpus[d].params[op].writeValue.address = sym_base + d * slot_size;
@@ -277,11 +275,10 @@ int main(int argc, char* argv[]) {
             cudaEventDestroy(gpus[d].ev_end[i]);
         }
         cudaStreamDestroy(gpus[d].cuda_stream);
-        // Unmap all slots from this GPU's context
-        for (int s = 0; s < nranks; s++) {
-            cuMemUnmap(sym_base + s * slot_size, slot_size);
-        }
     }
+    // Unmap once (process-wide)
+    for (int s = 0; s < nranks; s++)
+        cuMemUnmap(sym_base + s * slot_size, slot_size);
     cuMemAddressFree(sym_base, total_size);
     for (int d = 0; d < nranks; d++)
         cuMemRelease(mem_handles[d]);
