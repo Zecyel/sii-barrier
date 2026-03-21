@@ -361,6 +361,23 @@ int main(int argc, char* argv[]) {
         file_barrier(node_id, num_nodes, shared_dir, "post_warmup");
     MPI_Barrier(MPI_COMM_WORLD);
 
+    // Precise cross-node sync using NCCL before timing starts
+    // This eliminates startup ordering effects
+    for (int i = 0; i < 5; i++) {
+        ncclAllReduce(barrier.nccl_send_buf, barrier.nccl_recv_buf, 1,
+                      ncclInt8, ncclSum, nccl_comm, cuda_stream);
+        CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
+    }
+    // Reset flags again after sync warmup
+    CHECK_CUDA(cudaMemset(d_arrival_flag, 0, sizeof(uint32_t)));
+    CHECK_CUDA(cudaMemset(d_release_flag, 0, sizeof(uint32_t)));
+    barrier.intra_seq = 0;
+    barrier.inter_seq = 0;
+    // One final NCCL sync to align all ranks precisely
+    ncclAllReduce(barrier.nccl_send_buf, barrier.nccl_recv_buf, 1,
+                  ncclInt8, ncclSum, nccl_comm, cuda_stream);
+    CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
+
     // ===== Main test =====
     double* latencies = (double*)malloc(num_iters * sizeof(double));
     for (int iter = 0; iter < num_iters; iter++) {
