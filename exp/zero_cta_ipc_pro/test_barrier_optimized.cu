@@ -192,6 +192,10 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
     }
 
     // Algorithm-specific initialization
+    // Define variables outside switch to avoid initialization warnings
+    int parent = -1, left_child = -1, right_child = -1, partner_idx = 0;
+    int stage1_size = 0, stage2_size = 0;
+    
     switch (algorithm) {
         case ALG_ORIGINAL_FULL_WAIT:
             // Original algorithm: wait for all peers
@@ -205,9 +209,9 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
             
             // For binary tree barrier, each process waits for its parent and children
             // We need to calculate tree structure
-            int parent = (rank == 0) ? -1 : (rank - 1) / 2;
-            int left_child = 2 * rank + 1;
-            int right_child = 2 * rank + 2;
+            parent = (rank == 0) ? -1 : (rank - 1) / 2;
+            left_child = 2 * rank + 1;
+            right_child = 2 * rank + 2;
             
             // Count valid partners
             b->opt.tree.num_wait_partners = 0;
@@ -217,7 +221,7 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
             
             b->opt.tree.wait_partners = (int*)malloc(b->opt.tree.num_wait_partners * sizeof(int));
             
-            int partner_idx = 0;
+            partner_idx = 0;
             if (parent >= 0 && parent < nranks) {
                 b->opt.tree.wait_partners[partner_idx++] = parent;
             }
@@ -254,8 +258,7 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
             b->opt.staged.num_stages = 2;  // 2 stages for better pipelining
             b->opt.staged.stage_partners = (int**)malloc(b->opt.staged.num_stages * sizeof(int*));
             
-            // Define stage sizes outside the switch to avoid initialization warnings
-            int stage1_size, stage2_size;
+            // Assign stage sizes
             stage1_size = nranks / 2;
             stage2_size = nranks - 1 - stage1_size;
             
