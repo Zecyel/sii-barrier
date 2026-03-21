@@ -203,10 +203,7 @@ int main(int argc, char* argv[]) {
     ncclComm_t nccl_comms[MAX_GPUS];
     CHECK_NCCL(ncclCommInitAll(nccl_comms, nranks, NULL));
 
-    // IPC handles for Zero-CTA barrier
-    cudaIpcMemHandle_t ipc_handles[MAX_GPUS];
-    int* d_flags[MAX_GPUS];
-
+    // Per-GPU setup
     for (int d = 0; d < nranks; d++) {
         gpus[d].dev = d;
         gpus[d].nranks = nranks;
@@ -215,44 +212,48 @@ int main(int argc, char* argv[]) {
         CHECK_CUDA(cudaSetDevice(d));
         CHECK_CU(cuCtxGetCurrent(&gpus[d].ctx));
 
-        // Streams
         CHECK_CUDA(cudaStreamCreate(&gpus[d].compute_stream));
         CHECK_CUDA(cudaStreamCreate(&gpus[d].barrier_stream));
         gpus[d].barrier_cu_stream = (CUstream)gpus[d].barrier_stream;
 
-        // cuBLAS
         CHECK_CUBLAS(cublasCreate(&gpus[d].cublas));
         CHECK_CUBLAS(cublasSetStream(gpus[d].cublas, gpus[d].compute_stream));
 
-        // GEMM matrices
         int N = g_gemm_size;
         CHECK_CUDA(cudaMalloc(&gpus[d].d_A, N * N * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&gpus[d].d_B, N * N * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&gpus[d].d_C, N * N * sizeof(float)));
 
-        // NCCL buffers
         CHECK_CUDA(cudaMalloc(&gpus[d].nccl_buf_send, sizeof(int)));
         CHECK_CUDA(cudaMalloc(&gpus[d].nccl_buf_recv, sizeof(int)));
-
-        // Zero-CTA flag
-        CHECK_CUDA(cudaMalloc(&d_flags[d], sizeof(uint32_t)));
-        CHECK_CUDA(cudaMemset(d_flags[d], 0, sizeof(uint32_t)));
-        gpus[d].my_flag = (CUdeviceptr)d_flags[d];
-        CHECK_CUDA(cudaIpcGetMemHandle(&ipc_handles[d], d_flags[d]));
     }
 
-    // Exchange IPC handles
+    // Enable peer access between all GPU pairs
     for (int d = 0; d < nranks; d++) {
         CHECK_CUDA(cudaSetDevice(d));
         for (int p = 0; p < nranks; p++) {
-            if (p == d) {
-                gpus[d].peer_flags[p] = gpus[d].my_flag;
-            } else {
-                void* ptr;
-                CHECK_CUDA(cudaIpcOpenMemHandle(&ptr, ipc_handles[p],
-                           cudaIpcMemLazyEnablePeerAccess));
-                gpus[d].peer_flags[p] = (CUdeviceptr)ptr;
+            if (p != d) {
+                cudaError_t err = cudaDeviceEnablePeerAccess(p, 0);
+                if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
+                    fprintf(stderr, "Warning: cannot enable peer access %d->%d\n", d, p);
+                }
             }
+        }
+    }
+
+    // Allocate Zero-CTA flags (simple device pointers, no IPC needed in single-process)
+    int* d_flags[MAX_GPUS];
+    for (int d = 0; d < nranks; d++) {
+        CHECK_CUDA(cudaSetDevice(d));
+        CHECK_CUDA(cudaMalloc(&d_flags[d], sizeof(uint32_t)));
+        CHECK_CUDA(cudaMemset(d_flags[d], 0, sizeof(uint32_t)));
+        gpus[d].my_flag = (CUdeviceptr)d_flags[d];
+    }
+
+    // Set up peer flag pointers and batch params
+    for (int d = 0; d < nranks; d++) {
+        for (int p = 0; p < nranks; p++) {
+            gpus[d].peer_flags[p] = (CUdeviceptr)d_flags[p];  // direct pointer (peer access enabled)
         }
 
         // Build batch params
@@ -338,8 +339,6 @@ int main(int argc, char* argv[]) {
     pthread_barrier_destroy(&g_barrier);
     for (int d = 0; d < nranks; d++) {
         CHECK_CUDA(cudaSetDevice(d));
-        for (int p = 0; p < nranks; p++)
-            if (p != d) cudaIpcCloseMemHandle((void*)gpus[d].peer_flags[p]);
         cublasDestroy(gpus[d].cublas);
         cudaFree(gpus[d].d_A); cudaFree(gpus[d].d_B); cudaFree(gpus[d].d_C);
         cudaFree(gpus[d].nccl_buf_send); cudaFree(gpus[d].nccl_buf_recv);
