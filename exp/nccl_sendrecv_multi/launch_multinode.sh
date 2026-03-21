@@ -37,6 +37,7 @@ echo "[Node $NODE_ID] World size = $NUM_NODES x $GPUS_PER_NODE = $((NUM_NODES * 
 export NCCL_DEBUG=${NCCL_DEBUG:-WARN}
 export NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-brainpf7}
 export NCCL_IB_HCA=${NCCL_IB_HCA:-mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7}
+export NCCL_SHM_DISABLE=${NCCL_SHM_DISABLE:-1}  # avoid /dev/shm space issues in containers
 
 # Multi-node env vars
 export NODE_ID
@@ -45,6 +46,9 @@ export SHARED_DIR
 
 mpirun --allow-run-as-root \
     -np "$GPUS_PER_NODE" \
+    --mca coll ^ucc,hcoll \
+    --mca btl tcp,self \
+    --mca pml ob1 \
     "$BINARY" "$ALGO" "$ITERS"
 
 RC=$?
