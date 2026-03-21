@@ -232,29 +232,30 @@ int nccl_barrier_tournament(int rank, int nranks, ncclComm_t comm,
         }
     }
 
-    // Fan-out: winners send release to losers, top-down
-    // Start from the round where this rank exited (or top for rank 0)
+    // Fan-out: top-down release
+    // Step 1: If I'm a loser, first receive my own release from my winner
+    if (exit_round < rounds) {
+        int mask = 1 << exit_round;
+        int winner = rank & ~mask;
+        ncclGroupStart();
+        ncclRecv(recv_buf, 1, ncclInt8, winner, comm, stream);
+        ncclGroupEnd();
+        cudaStreamSynchronize(stream);
+        msg_count++;
+    }
+
+    // Step 2: Send release to my losers at rounds below my exit_round
+    // Champion (exit_round == rounds): releases at all rounds top-down
+    // A loser who exited at round r: releases at rounds r-1 down to 0
     for (int r = exit_round - 1; r >= 0; r--) {
         int mask = 1 << r;
-        if ((rank & mask) != 0) {
-            // Loser: receive release from winner
-            int winner = rank & ~mask;
+        int loser = rank | mask;
+        if (loser < nranks) {
             ncclGroupStart();
-            ncclRecv(recv_buf, 1, ncclInt8, winner, comm, stream);
+            ncclSend(send_buf, 1, ncclInt8, loser, comm, stream);
             ncclGroupEnd();
             cudaStreamSynchronize(stream);
             msg_count++;
-            // After receiving, continue to release own losers at lower rounds
-        } else {
-            // Winner: send release to loser
-            int loser = rank | mask;
-            if (loser < nranks) {
-                ncclGroupStart();
-                ncclSend(send_buf, 1, ncclInt8, loser, comm, stream);
-                ncclGroupEnd();
-                cudaStreamSynchronize(stream);
-                msg_count++;
-            }
         }
     }
 
