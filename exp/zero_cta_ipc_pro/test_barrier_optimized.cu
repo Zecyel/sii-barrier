@@ -171,23 +171,52 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
     CHECK_CUDA(cudaMemset(d_flag, 0, sizeof(uint32_t)));
     b->my_flag = (CUdeviceptr)d_flag;
 
-    // Exchange IPC handles (same as original)
-    cudaIpcMemHandle_t my_handle;
-    CHECK_CUDA(cudaIpcGetMemHandle(&my_handle, d_flag));
+    // Check if we have enough GPUs for IPC
+    int device_count;
+    cudaGetDeviceCount(&device_count);
+    
+    if (nranks > device_count) {
+        if (rank == 0) {
+            printf("Warning: More MPI ranks (%d) than available GPUs (%d).\n", nranks, device_count);
+            printf("Using shared memory simulation mode.\n");
+        }
+        
+        // Simulation mode: use local memory instead of IPC
+        for (int i = 0; i < nranks; i++) {
+            if (i == rank) {
+                b->peer_flags[i] = b->my_flag;
+            } else {
+                // Allocate local memory for simulation
+                int* d_flag_sim;
+                CHECK_CUDA(cudaMalloc(&d_flag_sim, sizeof(uint32_t)));
+                CHECK_CUDA(cudaMemset(d_flag_sim, 0, sizeof(uint32_t)));
+                b->peer_flags[i] = (CUdeviceptr)d_flag_sim;
+            }
+        }
+    } else {
+        // Normal IPC mode: exchange IPC handles
+        cudaIpcMemHandle_t my_handle;
+        CHECK_CUDA(cudaIpcGetMemHandle(&my_handle, d_flag));
 
-    cudaIpcMemHandle_t all_handles[MAX_GPUS];
-    MPI_Allgather(&my_handle, sizeof(cudaIpcMemHandle_t), MPI_BYTE,
-                  all_handles, sizeof(cudaIpcMemHandle_t), MPI_BYTE, MPI_COMM_WORLD);
+        cudaIpcMemHandle_t all_handles[MAX_GPUS];
+        MPI_Allgather(&my_handle, sizeof(cudaIpcMemHandle_t), MPI_BYTE,
+                      all_handles, sizeof(cudaIpcMemHandle_t), MPI_BYTE, MPI_COMM_WORLD);
 
-    // Open IPC handles (same as original)
-    for (int i = 0; i < nranks; i++) {
-        if (i == rank) {
-            b->peer_flags[i] = b->my_flag;
-        } else {
-            void* ptr;
-            CHECK_CUDA(cudaIpcOpenMemHandle(&ptr, all_handles[i],
-                       cudaIpcMemLazyEnablePeerAccess));
-            b->peer_flags[i] = (CUdeviceptr)ptr;
+        // Open IPC handles with better error handling
+        for (int i = 0; i < nranks; i++) {
+            if (i == rank) {
+                b->peer_flags[i] = b->my_flag;
+            } else {
+                void* ptr;
+                cudaError_t err = cudaIpcOpenMemHandle(&ptr, all_handles[i],
+                           cudaIpcMemLazyEnablePeerAccess);
+                if (err != cudaSuccess) {
+                    fprintf(stderr, "Rank %d: Failed to open IPC handle for rank %d: %s\n", 
+                           rank, i, cudaGetErrorString(err));
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+                b->peer_flags[i] = (CUdeviceptr)ptr;
+            }
         }
     }
 
@@ -512,10 +541,23 @@ void optimized_zero_cta_barrier_destroy(OptimizedZeroCTABarrier* b) {
             break;
     }
     
-    // Cleanup core resources (same as original)
-    for (int i = 0; i < b->nranks; i++) {
-        if (i != b->rank) {
-            cudaIpcCloseMemHandle((void*)b->peer_flags[i]);
+    // Cleanup core resources
+    int device_count;
+    cudaGetDeviceCount(&device_count);
+    
+    if (b->nranks > device_count) {
+        // Simulation mode: free all allocated memory
+        for (int i = 0; i < b->nranks; i++) {
+            if (i != b->rank) {
+                cudaFree((void*)b->peer_flags[i]);
+            }
+        }
+    } else {
+        // Normal IPC mode: close IPC handles
+        for (int i = 0; i < b->nranks; i++) {
+            if (i != b->rank) {
+                cudaIpcCloseMemHandle((void*)b->peer_flags[i]);
+            }
         }
     }
     cudaFree((void*)b->my_flag);
