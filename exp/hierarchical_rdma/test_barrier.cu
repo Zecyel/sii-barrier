@@ -409,6 +409,40 @@ int main(int argc, char* argv[]) {
         CHECK_CUDA(cudaHostGetDevicePointer((void**)&d_gpu_done, (void*)h_gpu_done, 0));
     }
 
+    // Host-mapped RDMA-done flag: CPU writes after RDMA, GPU waits before Phase 3
+    volatile uint32_t* h_rdma_done = NULL;
+    CUdeviceptr d_rdma_done = 0;
+    if (is_rep && num_nodes > 1) {
+        CHECK_CUDA(cudaHostAlloc((void**)&h_rdma_done, sizeof(uint32_t),
+                   cudaHostAllocMapped));
+        *h_rdma_done = 0;
+        CHECK_CUDA(cudaHostGetDevicePointer((void**)&d_rdma_done, (void*)h_rdma_done, 0));
+    }
+
+    // For representative: split Phase 1 into "write" (1 op) and "wait" (N-1 ops)
+    // so CPU can start RDMA after write, while GPU waits for peers in parallel
+    CUstreamBatchMemOpParams p1_write_params[2];  // write arrival flag
+    int p1_write_ops = 0;
+    CUstreamBatchMemOpParams p1_wait_params[MAX_GPUS];  // wait for peers
+    int p1_wait_ops = 0;
+    if (is_rep && num_nodes > 1) {
+        // Write own arrival flag only
+        p1_write_params[p1_write_ops].operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
+        p1_write_params[p1_write_ops].writeValue.address = peer_arr[local_rank];
+        p1_write_params[p1_write_ops].writeValue.value = 0;
+        p1_write_params[p1_write_ops].writeValue.flags = 0;
+        p1_write_ops++;
+        // Wait for all peers (separate batch, runs in parallel with RDMA)
+        for (int r = 0; r < local_size; r++) {
+            if (r == local_rank) continue;
+            p1_wait_params[p1_wait_ops].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+            p1_wait_params[p1_wait_ops].waitValue.address = peer_arr[r];
+            p1_wait_params[p1_wait_ops].waitValue.value = 0;
+            p1_wait_params[p1_wait_ops].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
+            p1_wait_ops++;
+        }
+    }
+
     // Stream
     cudaStream_t cuda_stream;
     CHECK_CUDA(cudaStreamCreate(&cuda_stream));
@@ -514,7 +548,6 @@ int main(int argc, char* argv[]) {
     }
     // One final sync after all iterations
     CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
-    }
 
     // ===== Stats =====
     double sum = 0, mn = 1e9, mx = 0;
