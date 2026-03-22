@@ -155,10 +155,6 @@ int main(int argc, char* argv[]) {
     CHECK_CUDA(cudaMalloc(&d_sync_flag, sizeof(int)));
     CHECK_CUDA(cudaMemset(d_sync_flag, 0, sizeof(int)));
 
-    int clock_khz;
-    cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, dev);
-    double clock_mhz = clock_khz / 1000.0;
-
     nvshmem_barrier_all();
 
     // Warmup
@@ -182,7 +178,7 @@ int main(int argc, char* argv[]) {
     double sum = 0, mn = 1e9, mx = 0;
     double* lats = (double*)malloc(num_iters * sizeof(double));
     for (int i = 0; i < num_iters; i++) {
-        double us = h_stats[i].wait_clk / clock_mhz;
+        double us = h_stats[i].wait_clk / 1000;
         lats[i] = us;
         sum += us; if (us < mn) mn = us; if (us > mx) mx = us;
     }

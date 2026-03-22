@@ -598,17 +598,16 @@ int main(int argc, char* argv[]) {
         for (int j = i + 1; j < num_iters; j++)
             if (lats[i] > lats[j]) { double t = lats[i]; lats[i] = lats[j]; lats[j] = t; }
     double p50 = lats[num_iters / 2];
-    double p99 = lats[(int)(num_iters * 0.99)];
 
-    printf("Rank %d (node%d:gpu%d): avg=%.2f us, min=%.2f us, p50=%.2f us, p99=%.2f us\n",
-           global_rank, node_id, dev, avg, mn, p50, p99);
+    printf("Rank %d (node%d:gpu%d): avg=%.2f us, min=%.2f us, p50=%.2f us, max=%.2f us\n",
+           global_rank, node_id, dev, avg, mn, p50, mx);
 
     // Global stats
     MPI_Barrier(MPI_COMM_WORLD);
     if (num_nodes > 1) {
         char sp[512];
         snprintf(sp, sizeof(sp), "%s/.rdma_stat_r%d", shared_dir, global_rank);
-        FILE* f = fopen(sp, "w"); fprintf(f, "%.6f %.6f %.6f %.6f\n", avg, mn, p50, p99); fclose(f);
+        FILE* f = fopen(sp, "w"); fprintf(f, "%.6f %.6f %.6f %.6f\n", avg, mn, p50, mx); fclose(f);
         MPI_Barrier(MPI_COMM_WORLD);
         if (local_rank == 0) file_barrier(node_id, num_nodes, shared_dir, "stats");
         MPI_Barrier(MPI_COMM_WORLD);
@@ -631,7 +630,7 @@ int main(int argc, char* argv[]) {
             printf("Global avg:   %.2f us\n", ga);
             printf("Global min:   %.2f us\n", gm);
             printf("Global p50:   %.2f us\n", gp);
-            printf("Global p99:   %.2f us\n", gq);
+            printf("Global  mx:   %.2f us\n", gq);
             printf("========================================\n");
             file_cleanup(0, num_nodes, shared_dir, "ready");
             file_cleanup(0, num_nodes, shared_dir, "pretest");
