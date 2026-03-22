@@ -4,8 +4,7 @@ NVSHMEM_HOME ?= $(HOME)/nvshmem
 NVCC = nvcc
 MPIFLAGS = -lmpi -L/usr/local/mpi/lib -I/usr/local/mpi/include
 NVSHMEM_FLAGS = -I$(NVSHMEM_HOME)/include \
-                -L$(NVSHMEM_HOME)/lib -lnvshmem_host -lnvshmem_device \
-                -rpath $(NVSHMEM_HOME)/lib
+                -L$(NVSHMEM_HOME)/lib -lnvshmem_host -lnvshmem_device
 CUDAFLAGS = -lcuda -lcudart
 WFLAGS = -Wno-deprecated-gpu-targets
 # NVSHMEM needs C++17 for some headers
