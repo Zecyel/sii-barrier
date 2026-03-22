@@ -400,10 +400,7 @@ int main(int argc, char* argv[]) {
     double p50 = lats[num_iters / 2];
     double p99 = lats[(int)(num_iters * 0.99)];
 
-    printf("PE %d (node%d:gpu%d): avg=%.2f us, min=%.2f us, p50=%.2f us, p99=%.2f us\n",
-           my_pe, node_id, dev, avg, mn, p50, p99);
-
-    // Global stats
+    // Gather all ranks' avg to PE 0, compute min/max/avg of avgs
     if (num_nodes > 1) {
         char* shared_dir = getenv("SHARED_DIR");
         if (!shared_dir) shared_dir = (char*)"/tmp";
@@ -412,48 +409,78 @@ int main(int argc, char* argv[]) {
         FILE* f = fopen(sp, "w");
         fprintf(f, "%.6f %.6f %.6f %.6f\n", avg, mn, p50, p99); fclose(f);
         nvshmem_barrier_all();
+
         if (my_pe == 0) {
-            double ga=0,gm=1e9,gp=0,gq=0;
+            double* all_avg = (double*)malloc(n_pes * sizeof(double));
+            double avg_of_avg = 0, min_of_avg = 1e9, max_of_avg = 0;
+
+            printf("\n--- Per-rank results ---\n");
             for (int r = 0; r < n_pes; r++) {
                 snprintf(sp, sizeof(sp), "%s/.nvshmem_hier_stat_pe%d", shared_dir, r);
                 FILE* sf = fopen(sp, "r");
-                if (sf) { double a,m,p,q; fscanf(sf,"%lf %lf %lf %lf",&a,&m,&p,&q);
-                    fclose(sf); unlink(sp); ga+=a; if(m<gm)gm=m; gp+=p; gq+=q; }
+                double a = 0, m = 0, p = 0, q = 0;
+                if (sf) { fscanf(sf, "%lf %lf %lf %lf", &a, &m, &p, &q); fclose(sf); unlink(sp); }
+                all_avg[r] = a;
+                printf("PE %2d: avg=%.2f us, min=%.2f us, p50=%.2f us, p99=%.2f us\n",
+                       r, a, m, p, q);
             }
-            ga/=n_pes; gp/=n_pes; gq/=n_pes;
-            printf("========================================\n");
+
+            for (int r = 0; r < n_pes; r++) {
+                avg_of_avg += all_avg[r];
+                if (all_avg[r] < min_of_avg) min_of_avg = all_avg[r];
+                if (all_avg[r] > max_of_avg) max_of_avg = all_avg[r];
+            }
+            avg_of_avg /= n_pes;
+
+            printf("\n========================================\n");
             printf("Hierarchical Barrier (Zero-CTA + NVSHMEM, multi-node)\n");
-            printf("World: %d PEs (nodes=%d x gpus=%d)\n", n_pes, num_nodes, local_size);
+            printf("World: %d PEs (nodes=%d x gpus=%d), Iters: %d\n", n_pes, num_nodes, local_size, num_iters);
             printf("Phase 1: cuStreamBatchMemOp intra-node (nvshmem_ptr)\n");
             printf("Phase 2: nvshmem_int_p inter-node (overlapped)\n");
             printf("Phase 3: cuStreamBatchMemOp release\n");
             printf("---\n");
-            printf("Global avg: %.2f us, min: %.2f us, p50: %.2f us, p99: %.2f us\n", ga,gm,gp,gq);
+            printf("Avg of per-rank avgs: %.2f us\n", avg_of_avg);
+            printf("Min of per-rank avgs: %.2f us\n", min_of_avg);
+            printf("Max of per-rank avgs: %.2f us\n", max_of_avg);
             printf("========================================\n");
+            free(all_avg);
         }
     } else {
         MPI_Barrier(MPI_COMM_WORLD);
-        double* all_avg = NULL, *all_min = NULL, *all_p50 = NULL, *all_p99 = NULL;
+        double* all_avg = NULL;
+        if (local_rank == 0) all_avg = (double*)malloc(local_size * sizeof(double));
+        MPI_Gather(&avg, 1, MPI_DOUBLE, all_avg, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+
+        double* all_min = NULL, *all_p50 = NULL, *all_p99 = NULL;
         if (local_rank == 0) {
-            all_avg = (double*)malloc(local_size * sizeof(double));
             all_min = (double*)malloc(local_size * sizeof(double));
             all_p50 = (double*)malloc(local_size * sizeof(double));
             all_p99 = (double*)malloc(local_size * sizeof(double));
         }
-        MPI_Gather(&avg, 1, MPI_DOUBLE, all_avg, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
         MPI_Gather(&mn, 1, MPI_DOUBLE, all_min, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
         MPI_Gather(&p50, 1, MPI_DOUBLE, all_p50, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
         MPI_Gather(&p99, 1, MPI_DOUBLE, all_p99, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+
         if (local_rank == 0) {
-            double ga=0,gm=1e9,gp=0,gq=0;
+            double avg_of_avg = 0, min_of_avg = 1e9, max_of_avg = 0;
+
+            printf("\n--- Per-rank results ---\n");
             for (int i = 0; i < local_size; i++) {
-                ga+=all_avg[i]; if(all_min[i]<gm)gm=all_min[i]; gp+=all_p50[i]; gq+=all_p99[i];
+                printf("PE %2d: avg=%.2f us, min=%.2f us, p50=%.2f us, p99=%.2f us\n",
+                       i, all_avg[i], all_min[i], all_p50[i], all_p99[i]);
+                avg_of_avg += all_avg[i];
+                if (all_avg[i] < min_of_avg) min_of_avg = all_avg[i];
+                if (all_avg[i] > max_of_avg) max_of_avg = all_avg[i];
             }
-            ga/=local_size; gp/=local_size; gq/=local_size;
-            printf("========================================\n");
+            avg_of_avg /= local_size;
+
+            printf("\n========================================\n");
             printf("Hierarchical Barrier (Zero-CTA + NVSHMEM)\n");
-            printf("PEs: %d\nGlobal avg: %.2f us, min: %.2f us, p50: %.2f us, p99: %.2f us\n",
-                   local_size, ga, gm, gp, gq);
+            printf("PEs: %d, Iters: %d\n", local_size, num_iters);
+            printf("---\n");
+            printf("Avg of per-rank avgs: %.2f us\n", avg_of_avg);
+            printf("Min of per-rank avgs: %.2f us\n", min_of_avg);
+            printf("Max of per-rank avgs: %.2f us\n", max_of_avg);
             printf("========================================\n");
             free(all_avg); free(all_min); free(all_p50); free(all_p99);
         }
