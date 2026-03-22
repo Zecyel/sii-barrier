@@ -1,7 +1,7 @@
 NVCC = nvcc
 NVSHMEM_HOME ?= $(HOME)/nvshmem
 
-MPIFLAGS = -lmpi -L/usr/local/mpi/lib -I/usr/local/mpi/include
+MPIFLAGS = -lmpi -L/opt/hpcx/ompi/lib -I/opt/hpcx/ompi/include
 CUDAFLAGS = -lcuda
 NVSHMEMFLAGS = -I$(NVSHMEM_HOME)/include -L$(NVSHMEM_HOME)/lib -lnvshmem_host -lnvshmem_device -Xlinker -rpath=$(NVSHMEM_HOME)/lib
 WFLAGS = -Wno-deprecated-gpu-targets
