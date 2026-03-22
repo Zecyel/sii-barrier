@@ -1,5 +1,5 @@
 NVCC = nvcc
-MPIFLAGS = -lmpi -L/usr/local/mpi/lib -I/usr/local/mpi/include
+MPIFLAGS = -lmpi -L/usr/local/mpi/lib -I/usr/localmpi//include
 CUDAFLAGS = -lcuda
 WFLAGS = -Wno-deprecated-gpu-targets
 
