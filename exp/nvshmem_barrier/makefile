@@ -11,7 +11,7 @@ NPROCS ?= 8
 ITERS ?= 100
 
 build: test_barrier.cu
-	$(NVCC) -o test_barrier test_barrier.cu $(ARCHFLAGS) $(NVSHMEMFLAGS) $(MPIFLAGS) $(CUDAFLAGS) $(WFLAGS)
+	$(NVCC) -rdc=true -o test_barrier test_barrier.cu $(ARCHFLAGS) $(NVSHMEMFLAGS) $(MPIFLAGS) $(CUDAFLAGS) $(WFLAGS)
 
 run: test_barrier
 	mpirun --allow-run-as-root -np $(NPROCS) \
