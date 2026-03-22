@@ -2,6 +2,8 @@
 # Launch hierarchical barrier on one node of a multi-node setup
 # Usage: ./launch.sh <node_id> <num_nodes> <shared_dir> [iters]
 
+export NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-bond0}
+
 set -e
 NODE_ID=${1:?"Usage: $0 <node_id> <num_nodes> <shared_dir> [iters]"}
 NUM_NODES=${2:?"Usage: $0 <node_id> <num_nodes> <shared_dir> [iters]"}
