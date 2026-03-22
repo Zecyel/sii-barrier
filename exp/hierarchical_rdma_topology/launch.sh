@@ -8,24 +8,30 @@ SHARED_DIR=${3:?"Usage: $0 <node_id> <num_nodes> <shared_dir> [iters]"}
 ITERS=${4:-100}
 GPUS_PER_NODE=${GPUS_PER_NODE:-8}
 
-# 可执行文件路径
-BINARY="${SHARED_DIR}/test_topo_barrier"
+# 获取当前脚本目录
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # 编译同步（仅在分布式模式下）
 if [ "$NUM_NODES" -gt 1 ]; then
     if [ "$NODE_ID" = "0" ]; then
         echo "[Node $NODE_ID] Building topology-aware barrier..."
-        cd "$SHARED_DIR" && make build
+        # 确保在源代码目录编译
+        cd "$SCRIPT_DIR" && make build
+        # 将可执行文件复制到共享目录
+        cp "$SCRIPT_DIR/test_topo_barrier" "$SHARED_DIR/"
         touch "${SHARED_DIR}/.topo_build_done"
     else
         echo "[Node $NODE_ID] Waiting for build..."
         while [ ! -f "${SHARED_DIR}/.topo_build_done" ]; do sleep 0.1; done
         sleep 2
     fi
+    # 使用共享目录中的可执行文件
+    BINARY="${SHARED_DIR}/test_topo_barrier"
 else
-    # 单节点模式：本地编译
+    # 单节点模式：本地编译和运行
     echo "[Node $NODE_ID] Building locally..."
-    make build
+    cd "$SCRIPT_DIR" && make build
+    BINARY="$SCRIPT_DIR/test_topo_barrier"
 fi
 
 echo "[Node $NODE_ID] Launching $GPUS_PER_NODE ranks (topology-aware RDMA barrier)"
