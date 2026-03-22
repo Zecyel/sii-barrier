@@ -212,16 +212,40 @@ int main(int argc, char* argv[]) {
             ncclGetUniqueId(&nccl_id);
             FILE* f = fopen(id_path, "wb");
             fwrite(&nccl_id, sizeof(nccl_id), 1, f);
+            fflush(f);
+            fsync(fileno(f));  // force flush to NFS
             fclose(f);
         }
         MPI_Barrier(MPI_COMM_WORLD);
         if (local_rank == 0) file_barrier(node_id, num_nodes, shared_dir, "nccl");
         MPI_Barrier(MPI_COMM_WORLD);
+        sleep(2);  // extra NFS propagation delay
         if (global_rank != 0) {
-            FILE* f = fopen(id_path, "rb");
+            // Retry read until file has correct size (NFS cache may be stale)
+            FILE* f = NULL;
+            for (int retry = 0; retry < 50; retry++) {
+                f = fopen(id_path, "rb");
+                if (f) {
+                    fseek(f, 0, SEEK_END);
+                    long sz = ftell(f);
+                    if (sz >= (long)sizeof(nccl_id)) {
+                        fseek(f, 0, SEEK_SET);
+                        break;
+                    }
+                    fclose(f);
+                    f = NULL;
+                }
+                usleep(100000);  // 100ms retry
+            }
+            if (!f) {
+                fprintf(stderr, "R%d: Cannot read %s after retries\n", global_rank, id_path);
+                MPI_Abort(MPI_COMM_WORLD, 1);
+            }
             fread(&nccl_id, sizeof(nccl_id), 1, f);
             fclose(f);
         }
+        // Broadcast within local MPI to ensure all local ranks have identical ID
+        MPI_Bcast(&nccl_id, sizeof(ncclUniqueId), MPI_BYTE, 0, MPI_COMM_WORLD);
     } else {
         if (local_rank == 0) ncclGetUniqueId(&nccl_id);
         MPI_Bcast(&nccl_id, sizeof(ncclUniqueId), MPI_BYTE, 0, MPI_COMM_WORLD);
