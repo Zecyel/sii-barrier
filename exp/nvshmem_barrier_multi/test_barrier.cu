@@ -65,9 +65,75 @@ int main(int argc, char* argv[]) {
 
     // Init NVSHMEM
     if (num_nodes > 1) {
-        // UID bootstrap (env vars set by launch.sh)
-        nvshmem_init();
+        // UID bootstrap: rank 0 generates uniqueid, shares via file, all init with it
+        nvshmemx_uniqueid_t uid;
+        char* shared_dir = getenv("SHARED_DIR");
+        if (!shared_dir) shared_dir = (char*)"/tmp";
+        char uid_path[512];
+        snprintf(uid_path, sizeof(uid_path), "%s/.nvshmem_uid", shared_dir);
+
+        if (local_rank == 0 && node_id == 0) {
+            // Global rank 0: generate and write UID
+            nvshmemx_get_uniqueid(&uid);
+            FILE* f = fopen(uid_path, "wb");
+            fwrite(&uid, sizeof(uid), 1, f);
+            fflush(f); fsync(fileno(f));
+            fclose(f);
+        }
+
+        // File barrier: wait for UID file to be ready
+        MPI_Barrier(MPI_COMM_WORLD);  // local sync
+        if (local_rank == 0) {
+            // Signal ready
+            char marker[512];
+            snprintf(marker, sizeof(marker), "%s/.nvshmem_uid_ready_n%d", shared_dir, node_id);
+            FILE* mf = fopen(marker, "w"); fprintf(mf, "1"); fclose(mf);
+            // Wait for all nodes
+            for (int n = 0; n < num_nodes; n++) {
+                snprintf(marker, sizeof(marker), "%s/.nvshmem_uid_ready_n%d", shared_dir, n);
+                while (access(marker, F_OK) != 0) usleep(1000);
+            }
+            usleep(50000);  // NFS settle
+        }
+        MPI_Barrier(MPI_COMM_WORLD);  // local sync
+
+        // All ranks read UID (except the one that generated it)
+        if (!(local_rank == 0 && node_id == 0)) {
+            FILE* f = NULL;
+            for (int retry = 0; retry < 100; retry++) {
+                f = fopen(uid_path, "rb");
+                if (f) {
+                    fseek(f, 0, SEEK_END);
+                    if (ftell(f) >= (long)sizeof(uid)) {
+                        fseek(f, 0, SEEK_SET);
+                        fread(&uid, sizeof(uid), 1, f);
+                        fclose(f); break;
+                    }
+                    fclose(f);
+                }
+                f = NULL;
+                usleep(100000);
+            }
+        }
+        // Broadcast UID within local MPI
+        MPI_Bcast(&uid, sizeof(uid), MPI_BYTE, 0, MPI_COMM_WORLD);
+
+        nvshmemx_init_attr_t attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.uid = uid;
+        nvshmemx_init_attr(NVSHMEMX_INIT_WITH_UNIQUEID, &attr);
+
+        // Cleanup markers
+        if (local_rank == 0 && node_id == 0) {
+            char marker[512];
+            for (int n = 0; n < num_nodes; n++) {
+                snprintf(marker, sizeof(marker), "%s/.nvshmem_uid_ready_n%d", shared_dir, n);
+                unlink(marker);
+            }
+            unlink(uid_path);
+        }
     } else {
+        // Single node: MPI bootstrap
         nvshmemx_init_attr_t attr;
         memset(&attr, 0, sizeof(attr));
         MPI_Comm comm = MPI_COMM_WORLD;
