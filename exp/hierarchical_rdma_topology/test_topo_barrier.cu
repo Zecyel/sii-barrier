@@ -129,7 +129,9 @@ static int rdma_init(RDMABarrier *b, int node_id, int num_nodes,
 
     b->pd = ibv_alloc_pd(b->ctx);
     b->cq = ibv_create_cq(b->ctx, 16, NULL, NULL, 0);
-    posix_memalign((void **)&b->local_flag, 64, sizeof(uint32_t));
+    if (posix_memalign((void **)&b->local_flag, 64, sizeof(uint32_t)) != 0) {
+        fprintf(stderr, "posix_memalign failed\n"); return -1;
+    }
     *b->local_flag = 0;  b->seq = 0;
 
     b->mr = ibv_reg_mr(b->pd, (void *)b->local_flag, sizeof(uint32_t),
@@ -168,8 +170,10 @@ static int rdma_init(RDMABarrier *b, int node_id, int num_nodes,
             fseek(f, 0, SEEK_END);
             if (ftell(f) >= (long)sizeof(QPInfo)) {
                 fseek(f, 0, SEEK_SET);
-                fread(&peer_info, sizeof(peer_info), 1, f);
-                fclose(f); break;
+                if (fread(&peer_info, sizeof(peer_info), 1, f) == 1) {
+                    fclose(f); break;
+                }
+                fclose(f);
             }
             fclose(f);
         }
@@ -700,7 +704,8 @@ int main(int argc, char *argv[]) {
             for (int r = 0; r < world_size; r++) {
                 snprintf(sp, sizeof(sp), "%s/.rdma_stat_r%d", shared_dir, r);
                 FILE *f = fopen(sp, "r"); double a, m, p, q;
-                fscanf(f, "%lf %lf %lf %lf", &a, &m, &p, &q);
+                if (fscanf(f, "%lf %lf %lf %lf", &a, &m, &p, &q) != 4)
+                    a = m = p = q = 0.0;
                 fclose(f); unlink(sp);
                 ga += a; if (m < gm) gm = m; gp += p; gq += q;
             }

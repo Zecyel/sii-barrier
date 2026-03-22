@@ -205,7 +205,7 @@ static void *monitor_thread_fn(void *arg) {
                     strncpy(ev->ib_device_name, cur_devs[d].name,
                             sizeof(ev->ib_device_name) - 1);
                     snprintf(ev->description, sizeof(ev->description),
-                             "%s port %d: %s → %s",
+                             "%.63s port %d: %s -> %s",
                              cur_devs[d].name, p + 1,
                              topo_ib_state_str(old_st),
                              topo_ib_state_str(new_st));
