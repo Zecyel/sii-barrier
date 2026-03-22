@@ -11,8 +11,13 @@ ITERS ?= 100
 test_gdrdma: test_gdrdma.cu
 	$(NVCC) -o test_gdrdma test_gdrdma.cu $(CUDAFLAGS) $(IBFLAGS) $(WFLAGS)
 
-check: test_gdrdma
-	./test_gdrdma
+# E2E GPUDirect RDMA test (no MPI, run manually on each node)
+test_e2e: test_gdr_e2e.cu
+	$(NVCC) -o test_gdr_e2e test_gdr_e2e.cu $(CUDAFLAGS) $(IBFLAGS) $(WFLAGS)
+
+check_e2e: test_e2e
+	@echo "Run on Node A: NODE_ID=0 NUM_NODES=2 SHARED_DIR=$$PWD ./test_gdr_e2e"
+	@echo "Run on Node B: NODE_ID=1 NUM_NODES=2 SHARED_DIR=$$PWD ./test_gdr_e2e"
 
 # Full barrier
 build: test_barrier.cu
