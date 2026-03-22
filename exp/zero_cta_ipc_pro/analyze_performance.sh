@@ -19,7 +19,7 @@ echo "Output directory: $OUTPUT_DIR"
 echo ""
 
 # Build the program if not already built
-if [ ! -f "gpu_barrier_pro" ]; then
+if [ ! -f "optimized_zero_cta_barrier" ]; then
     echo "Building program..."
     make build
     if [ $? -ne 0 ]; then
@@ -39,7 +39,7 @@ run_test() {
     # Run the test and capture output
     mpirun --allow-run-as-root -np $scale \
         --mca coll ^ucc,hcoll --mca btl tcp,self --mca pml ob1 \
-        ./gpu_barrier_pro $ITERS $algorithm 2>&1 | tee $output_file
+        ./optimized_zero_cta_barrier $ITERS $algorithm 2>&1 | tee $output_file
     
     # Extract key metrics
     local avg_latency=$(grep "Global avg:" $output_file | awk '{print $3}')
