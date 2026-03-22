@@ -141,16 +141,16 @@ int gdr_init(GDRBarrier* b, int node_id, int num_nodes, const char* shared_dir, 
 
     // Exchange via shared file
     char path[512];
-    snprintf(path, sizeof(path), "%s/.gdr_qp_n%d", shared_dir, node_id);
+    snprintf(path, sizeof(path), "%s/.gdr_qpdata_n%d", shared_dir, node_id);
     FILE* f = fopen(path, "wb");
     fwrite(&my_info, sizeof(my_info), 1, f);
     fflush(f); fsync(fileno(f)); fclose(f);
 
-    file_barrier(node_id, num_nodes, shared_dir, "qp");
+    file_barrier(node_id, num_nodes, shared_dir, "qpxchg");
 
     int peer_id = 1 - node_id;
     QPInfo peer_info;
-    snprintf(path, sizeof(path), "%s/.gdr_qp_n%d", shared_dir, peer_id);
+    snprintf(path, sizeof(path), "%s/.gdr_qpdata_n%d", shared_dir, peer_id);
     for (int retry = 0; retry < 100; retry++) {
         f = fopen(path, "rb");
         if (f && (fseek(f, 0, SEEK_END), ftell(f)) >= (long)sizeof(QPInfo)) {
@@ -185,9 +185,9 @@ int gdr_init(GDRBarrier* b, int node_id, int num_nodes, const char* shared_dir, 
 
     if (node_id == 0) {
         for (int n = 0; n < num_nodes; n++) {
-            snprintf(path, sizeof(path), "%s/.gdr_qp_n%d", shared_dir, n); unlink(path);
+            snprintf(path, sizeof(path), "%s/.gdr_qpdata_n%d", shared_dir, n); unlink(path);
         }
-        file_cleanup(0, num_nodes, shared_dir, "qp");
+        file_cleanup(0, num_nodes, shared_dir, "qpxchg");
         file_cleanup(0, num_nodes, shared_dir, "rts");
     }
     return 0;
@@ -235,7 +235,7 @@ void gdr_destroy(GDRBarrier* b) {
 // ============================================================
 int main(int argc, char* argv[]) {
     int num_iters = 100;
-    int warmup = 50;
+    int warmup = 10;
 
     MPI_Init(&argc, &argv);
     int local_rank, local_size;
@@ -263,10 +263,28 @@ int main(int argc, char* argv[]) {
 
     int is_rep = (local_rank == 0);
 
-    if (global_rank == 0)
+    if (global_rank == 0) {
         printf("Hierarchical Barrier (Zero-CTA + GPUDirect RDMA)\n"
                "World: %d (nodes=%d x local=%d), Iters: %d\n",
                world_size, num_nodes, local_size, num_iters);
+        // Clean up any leftover files from previous crashed runs
+        char cp[512];
+        const char* tags[] = {"qpxchg", "qp", "rts", "ready", "warmup", "pre", "stats", NULL};
+        for (int t = 0; tags[t]; t++)
+            for (int n = 0; n < num_nodes; n++) {
+                snprintf(cp, sizeof(cp), "%s/.gdr_%s_n%d", shared_dir, tags[t], n); unlink(cp);
+            }
+        for (int n = 0; n < num_nodes; n++) {
+            snprintf(cp, sizeof(cp), "%s/.gdr_qpdata_n%d", shared_dir, n); unlink(cp);
+        }
+        for (int r = 0; r < world_size; r++) {
+            snprintf(cp, sizeof(cp), "%s/.gdr_stat_r%d", shared_dir, r); unlink(cp);
+        }
+    }
+    MPI_Barrier(MPI_COMM_WORLD);
+    if (num_nodes > 1 && local_rank == 0)
+        file_barrier(node_id, num_nodes, shared_dir, "cleanup");
+    MPI_Barrier(MPI_COMM_WORLD);
 
     // ===== IPC flags for intra-node =====
     int* d_arrival_flag;
@@ -392,39 +410,44 @@ int main(int argc, char* argv[]) {
         CHECK_CUDA(cudaEventCreate(&ev_end[i]));
     }
 
-    // ===== Warmup =====
+    // ===== Warmup (simple sequential, no overlap — reliability over speed) =====
     uint32_t intra_seq = 0, inter_seq = 0, gpu_done_seq = 0;
     for (int w = 0; w < warmup; w++) {
         intra_seq++;
-        if (num_nodes > 1 && is_rep) {
-            p1_write[0].writeValue.value = intra_seq;
-            CHECK_CU(cuStreamBatchMemOp(stream, p1_write_n, p1_write, 0));
-            gpu_done_seq++;
-            CHECK_CU(cuStreamWriteValue32(stream, d_gpu_done, gpu_done_seq, 0));
-            for (int i = 0; i < p1_wait_n; i++) p1_wait[i].waitValue.value = intra_seq;
-            CHECK_CU(cuStreamBatchMemOp(stream, p1_wait_n, p1_wait, 0));
-            while (*h_gpu_done < gpu_done_seq) {}
-            gdr_barrier_exec(&rdma);
-            // GPU waits for peer's RDMA write to arrive in GPU memory
-            CHECK_CU(cuStreamWaitValue32(stream, rdma.d_flag_cu, rdma.seq, CU_STREAM_WAIT_VALUE_GEQ));
-            inter_seq++;
-            for (int i = 0; i < p3_n; i++) p3[i].writeValue.value = inter_seq;
-            CHECK_CU(cuStreamBatchMemOp(stream, p3_n, p3, 0));
-        } else {
-            p1_all[0].writeValue.value = intra_seq;
-            for (int i = 1; i < p1_all_n; i++) p1_all[i].waitValue.value = intra_seq;
-            CHECK_CU(cuStreamBatchMemOp(stream, p1_all_n, p1_all, 0));
-            if (num_nodes > 1) {
-                inter_seq++;
-                p3[0].waitValue.value = inter_seq;
-                CHECK_CU(cuStreamBatchMemOp(stream, p3_n, p3, 0));
-            }
-        }
+        // Phase 1: all ranks do intra-node barrier
+        p1_all[0].writeValue.value = intra_seq;
+        for (int i = 1; i < p1_all_n; i++) p1_all[i].waitValue.value = intra_seq;
+        CHECK_CU(cuStreamBatchMemOp(stream, p1_all_n, p1_all, 0));
         CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
+
+        // Phase 2: representatives do RDMA (sequential, with cudaStreamSync)
+        if (num_nodes > 1 && is_rep) {
+            gdr_barrier_exec(&rdma);
+            CHECK_CU(cuStreamWaitValue32(stream, rdma.d_flag_cu, rdma.seq,
+                     CU_STREAM_WAIT_VALUE_GEQ));
+            CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
+        }
+
+        // Phase 3: release
+        if (num_nodes > 1) {
+            inter_seq++;
+            if (is_rep) {
+                for (int i = 0; i < p3_n; i++) p3[i].writeValue.value = inter_seq;
+            } else {
+                p3[0].waitValue.value = inter_seq;
+            }
+            CHECK_CU(cuStreamBatchMemOp(stream, p3_n, p3, 0));
+            CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
+        }
+
+        // Cross-node sync every iteration (ensures no node races ahead)
+        MPI_Barrier(MPI_COMM_WORLD);
+        if (num_nodes > 1 && local_rank == 0)
+            file_barrier(node_id, num_nodes, shared_dir, "warmup");
         MPI_Barrier(MPI_COMM_WORLD);
     }
 
-    // Reset
+    // Reset (safe because all nodes are synced via file_barrier above)
     CHECK_CUDA(cudaMemset(d_arrival_flag, 0, sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(d_release_flag, 0, sizeof(uint32_t)));
     intra_seq = 0; inter_seq = 0; gpu_done_seq = 0;
@@ -435,19 +458,6 @@ int main(int argc, char* argv[]) {
     }
     MPI_Barrier(MPI_COMM_WORLD);
     if (num_nodes > 1 && local_rank == 0) file_barrier(node_id, num_nodes, shared_dir, "pre");
-    MPI_Barrier(MPI_COMM_WORLD);
-
-    // RDMA sync before test (use GPU-side wait, not CPU polling)
-    if (num_nodes > 1 && is_rep) {
-        for (int s = 0; s < 10; s++) {
-            gdr_barrier_exec(&rdma);
-            // GPU waits for peer's RDMA write to land in local GPU memory
-            CHECK_CU(cuStreamWaitValue32(stream, rdma.d_flag_cu, rdma.seq, CU_STREAM_WAIT_VALUE_GEQ));
-            CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
-        }
-        rdma.seq = 0;
-        CHECK_CUDA(cudaMemset(rdma.d_flag, 0, sizeof(uint32_t)));
-    }
     MPI_Barrier(MPI_COMM_WORLD);
 
     // ===== Main test =====
