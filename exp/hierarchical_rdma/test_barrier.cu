@@ -460,6 +460,26 @@ int main(int argc, char* argv[]) {
         file_barrier(node_id, num_nodes, shared_dir, "pretest");
     MPI_Barrier(MPI_COMM_WORLD);
 
+    // Precise cross-node sync using RDMA before main test (eliminates startup skew)
+    if (num_nodes > 1 && is_rep) {
+        for (int s = 0; s < 10; s++) {
+            rdma.seq++;
+            // RDMA write to peer
+            uint32_t sv = rdma.seq;
+            struct ibv_sge ssge = {}; ssge.addr = (uint64_t)&sv; ssge.length = 4; ssge.lkey = 0;
+            struct ibv_send_wr swr = {}; swr.opcode = IBV_WR_RDMA_WRITE;
+            swr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+            swr.wr.rdma.remote_addr = rdma.peer_addr; swr.wr.rdma.rkey = rdma.peer_rkey;
+            swr.sg_list = &ssge; swr.num_sge = 1;
+            struct ibv_send_wr* bwr; ibv_post_send(rdma.qp, &swr, &bwr);
+            struct ibv_wc wc; while (ibv_poll_cq(rdma.cq, 1, &wc) < 1) {}
+            while (*rdma.local_flag < rdma.seq) {}
+        }
+        // Reset RDMA state for main test
+        rdma.seq = 0; *rdma.local_flag = 0;
+    }
+    MPI_Barrier(MPI_COMM_WORLD);  // all local ranks wait for rep sync
+
     // ===== Main test =====
     for (int iter = 0; iter < num_iters; iter++) {
         CHECK_CUDA(cudaEventRecord(ev_start[iter], cuda_stream));
