@@ -1,10 +1,16 @@
 // Topology-Aware Zero-CTA Barrier using cuStreamBatchMemOp + CUDA IPC
 //
-// Enhanced version with real-time topology awareness:
-// 1. Dynamic topology detection and monitoring
-// 2. Adaptive communication pattern selection
-// 3. Optimal partner mapping based on actual hardware topology
-// 4. Real-time performance optimization
+// 拓扑感知的内容：
+//   1. 每个 GPU 到其他 GPU 的点对点带宽（通过 cudaMemcpyPeer 实测）
+//   2. 链路类型：NVLink（高带宽、低延迟）vs PCIe（低带宽、高延迟）
+//      —— 通过 cudaDevP2PAttrNativeAtomicSupported 区分
+//   3. 链路性能排名（cudaDevP2PAttrPerformanceRank）
+//
+// 拓扑信息如何影响屏障：
+//   在 cuStreamBatchMemOp 的 WAIT_VALUE 参数列表中，
+//   按带宽从高到低排列各 peer 的等待操作。
+//   Copy Engine 先轮询最快链路的 peer，在其完成后继续轮询次快的。
+//   这使得高带宽链路的完成信号能被尽早检测到，减少整体屏障延迟。
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,530 +18,332 @@
 #include <mpi.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
-#include <math.h>
-#include <time.h>
-#include <pthread.h>
-#include <unistd.h>
 
 #define MAX_GPUS 64
-#define MAX_NODES 128
-#define TOPOLOGY_UPDATE_INTERVAL 2000  // 2秒更新间隔
 
 // ============================================================
-// Topology Structures
+// Error checking
 // ============================================================
-
-typedef struct {
-    int node_id;
-    int gpu_count;
-    int gpu_ids[MAX_GPUS];
-    float bandwidth_matrix[MAX_GPUS][MAX_GPUS];
-    int latency_matrix[MAX_GPUS][MAX_GPUS];
-    int nvlink_connections[MAX_GPUS][MAX_GPUS];
-    uint64_t last_update_time;
-} NodeTopology;
-
-typedef struct {
-    int total_nodes;
-    int total_gpus;
-    NodeTopology nodes[MAX_NODES];
-    int cross_node_bandwidth[MAX_NODES][MAX_NODES];
-    int cross_node_latency[MAX_NODES][MAX_NODES];
-    int optimal_communication_pattern;
-    uint64_t topology_version;
-} GlobalTopology;
-
-typedef struct {
-    pthread_t monitor_thread;
-    int running;
-    int update_interval_ms;
-    GlobalTopology* current_topology;
-} TopologyMonitor;
-
-// ============================================================
-// Topology Measurement Functions
-// ============================================================
-
-float measure_gpu_bandwidth(int src_gpu, int dst_gpu, int data_size) {
-    cudaSetDevice(src_gpu);
-    
-    void *d_src, *d_dst;
-    cudaMalloc(&d_src, data_size);
-    cudaMalloc(&d_dst, data_size);
-    
-    cudaEvent_t start, stop;
-    cudaEventCreate(&start);
-    cudaEventCreate(&stop);
-    
-    // 预热
-    for (int i = 0; i < 10; i++) {
-        cudaMemcpy(d_dst, d_src, data_size, cudaMemcpyDeviceToDevice);
-    }
-    
-    // 正式测量
-    cudaEventRecord(start);
-    for (int i = 0; i < 100; i++) {
-        cudaMemcpy(d_dst, d_src, data_size, cudaMemcpyDeviceToDevice);
-    }
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
-    
-    float ms;
-    cudaEventElapsedTime(&ms, start, stop);
-    
-    float bandwidth = (data_size * 100.0 * 1000.0) / (ms * 1024 * 1024);  // MB/s
-    
-    cudaFree(d_src);
-    cudaFree(d_dst);
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    
-    return bandwidth;
-}
-
-int measure_gpu_latency(int src_gpu, int dst_gpu) {
-    cudaSetDevice(src_gpu);
-    
-    int *d_src, *d_dst;
-    cudaMalloc(&d_src, sizeof(int));
-    cudaMalloc(&d_dst, sizeof(int));
-    
-    cudaEvent_t start, stop;
-    cudaEventCreate(&start);
-    cudaEventCreate(&stop);
-    
-    int value = 42;
-    cudaMemcpy(d_src, &value, sizeof(int), cudaMemcpyHostToDevice);
-    
-    cudaEventRecord(start);
-    cudaMemcpy(d_dst, d_src, sizeof(int), cudaMemcpyDeviceToDevice);
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
-    
-    float ms;
-    cudaEventElapsedTime(&ms, start, stop);
-    int latency_us = (int)(ms * 1000.0);
-    
-    cudaFree(d_src);
-    cudaFree(d_dst);
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    
-    return latency_us;
-}
-
-int detect_nvlink_connection(int gpu1, int gpu2) {
-    int can_access;
-    cudaDeviceCanAccessPeer(&can_access, gpu1, gpu2);
-    
-    if (can_access) {
-        cudaSetDevice(gpu1);
-        cudaDeviceEnablePeerAccess(gpu2, 0);
-        
-        float bandwidth = measure_gpu_bandwidth(gpu1, gpu2, 1024*1024);
-        
-        if (bandwidth > 50.0) {
-            return 1;
-        }
-    }
-    
-    return 0;
-}
-
-// ============================================================
-// Topology Discovery
-// ============================================================
-
-void discover_local_topology(NodeTopology* topology, int node_id) {
-    topology->node_id = node_id;
-    cudaGetDeviceCount(&topology->gpu_count);
-    
-    printf("Node %d: Discovering %d GPUs\n", node_id, topology->gpu_count);
-    
-    for (int i = 0; i < topology->gpu_count; i++) {
-        topology->gpu_ids[i] = i;
-        
-        for (int j = 0; j < topology->gpu_count; j++) {
-            if (i == j) {
-                topology->bandwidth_matrix[i][j] = 0;
-                topology->latency_matrix[i][j] = 0;
-                topology->nvlink_connections[i][j] = 0;
-            } else {
-                topology->bandwidth_matrix[i][j] = measure_gpu_bandwidth(i, j, 1024*1024);
-                topology->latency_matrix[i][j] = measure_gpu_latency(i, j);
-                topology->nvlink_connections[i][j] = detect_nvlink_connection(i, j);
-                
-                printf("  GPU %d -> GPU %d: BW=%.1f GB/s, Latency=%d us, NVLink=%d\n",
-                       i, j, topology->bandwidth_matrix[i][j]/1000.0, 
-                       topology->latency_matrix[i][j], topology->nvlink_connections[i][j]);
-            }
-        }
-    }
-    
-    topology->last_update_time = time(NULL);
-}
-
-void exchange_cross_node_info(GlobalTopology* topology, int my_node_id, int my_rank) {
-    int node_gpu_count[MAX_NODES];
-    MPI_Allgather(&topology->nodes[my_node_id].gpu_count, 1, MPI_INT,
-                  node_gpu_count, 1, MPI_INT, MPI_COMM_WORLD);
-    
-    if (my_rank == 0) {
-        for (int dst_node = 0; dst_node < topology->total_nodes; dst_node++) {
-            if (dst_node != my_node_id) {
-                double start_time = MPI_Wtime();
-                
-                for (int i = 0; i < 10; i++) {
-                    MPI_Sendrecv(NULL, 0, MPI_BYTE, dst_node, 0,
-                                 NULL, 0, MPI_BYTE, dst_node, 0,
-                                 MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-                }
-                
-                double end_time = MPI_Wtime();
-                double avg_latency = (end_time - start_time) * 1000000.0 / 20.0;
-                
-                topology->cross_node_latency[my_node_id][dst_node] = (int)avg_latency;
-                
-                if (avg_latency < 10.0) {
-                    topology->cross_node_bandwidth[my_node_id][dst_node] = 100;
-                } else if (avg_latency < 50.0) {
-                    topology->cross_node_bandwidth[my_node_id][dst_node] = 40;
-                } else {
-                    topology->cross_node_bandwidth[my_node_id][dst_node] = 10;
-                }
-                
-                printf("Node %d -> Node %d: Latency=%.1f us, BW=%d Gbps\n",
-                       my_node_id, dst_node, avg_latency, 
-                       topology->cross_node_bandwidth[my_node_id][dst_node]);
-            }
-        }
-    }
-    
-    MPI_Bcast(&topology->cross_node_latency[my_node_id][0], MAX_NODES, MPI_INT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(&topology->cross_node_bandwidth[my_node_id][0], MAX_NODES, MPI_INT, 0, MPI_COMM_WORLD);
-}
-
-int analyze_communication_pattern(GlobalTopology* topology) {
-    int total_nvlink_pairs = 0;
-    int total_gpus = 0;
-    
-    for (int node = 0; node < topology->total_nodes; node++) {
-        total_gpus += topology->nodes[node].gpu_count;
-        
-        for (int i = 0; i < topology->nodes[node].gpu_count; i++) {
-            for (int j = i+1; j < topology->nodes[node].gpu_count; j++) {
-                if (topology->nodes[node].nvlink_connections[i][j] > 0) {
-                    total_nvlink_pairs++;
-                }
-            }
-        }
-    }
-    
-    if (total_nvlink_pairs > total_gpus * 0.8) {
-        return 1;  // ALL_TO_ALL
-    } else if (topology->total_nodes == 1) {
-        return 2;  // INTRA_NODE_OPTIMIZED
-    } else if (topology->total_nodes <= 4) {
-        return 3;  // TREE_BASED
-    } else {
-        return 4;  // DISSEMINATION
-    }
-}
-
-// ============================================================
-// Topology-Aware Barrier Structures
-// ============================================================
-
-struct TopologyAwareBarrier {
-    int rank;
-    int nranks;
-    uint32_t seq_num;
-    
-    CUdeviceptr my_flag;
-    CUdeviceptr peer_flags[MAX_GPUS];
-    
-    // Topology-aware communication
-    GlobalTopology* topology;
-    int optimal_partner_map[MAX_GPUS];  // 基于拓扑的最优通信伙伴映射
-    int communication_pattern;          // 当前通信模式
-    
-    // Batch operation parameters
-    CUstreamBatchMemOpParams params[MAX_GPUS + 2];
-    int num_ops;
-};
-
-// ============================================================
-// Topology Monitoring
-// ============================================================
-
-void* topology_monitor_thread(void* arg) {
-    TopologyMonitor* monitor = (TopologyMonitor*)arg;
-    
-    while (monitor->running) {
-        int topology_changed = 0;
-        
-        int current_gpu_count;
-        cudaGetDeviceCount(&current_gpu_count);
-        
-        if (current_gpu_count != monitor->current_topology->nodes[0].gpu_count) {
-            printf("Topology change detected: GPU count changed from %d to %d\n",
-                   monitor->current_topology->nodes[0].gpu_count, current_gpu_count);
-            topology_changed = 1;
-        }
-        
-        if (!topology_changed) {
-            int gpu1 = rand() % current_gpu_count;
-            int gpu2 = rand() % current_gpu_count;
-            if (gpu1 != gpu2) {
-                float current_bw = measure_gpu_bandwidth(gpu1, gpu2, 1024*1024);
-                float previous_bw = monitor->current_topology->nodes[0].bandwidth_matrix[gpu1][gpu2];
-                
-                if (fabs(current_bw - previous_bw) / previous_bw > 0.2) {
-                    printf("Topology change detected: BW changed from %.1f to %.1f GB/s\n",
-                           previous_bw/1000.0, current_bw/1000.0);
-                    topology_changed = 1;
-                }
-            }
-        }
-        
-        if (topology_changed) {
-            discover_local_topology(&monitor->current_topology->nodes[0], 0);
-            monitor->current_topology->topology_version++;
-            
-            monitor->current_topology->optimal_communication_pattern = 
-                analyze_communication_pattern(monitor->current_topology);
-            
-            printf("Topology updated to version %lu, new pattern: %d\n",
-                   monitor->current_topology->topology_version,
-                   monitor->current_topology->optimal_communication_pattern);
-        }
-        
-        usleep(monitor->update_interval_ms * 1000);
-    }
-    
-    return NULL;
-}
-
-// ============================================================
-// Topology-Aware Barrier Implementation
-// ============================================================
-
 #define CHECK_CUDA(call) do { \
-    cudaError_t err = (call); \
-    if (err != cudaSuccess) { \
+    cudaError_t _e = (call); \
+    if (_e != cudaSuccess) { \
         fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, \
-                cudaGetErrorString(err)); \
+                cudaGetErrorString(_e)); \
         MPI_Abort(MPI_COMM_WORLD, 1); \
     } \
 } while(0)
 
 #define CHECK_CU(call) do { \
-    CUresult err = (call); \
-    if (err != CUDA_SUCCESS) { \
-        const char* errStr; \
-        cuGetErrorString(err, &errStr); \
-        fprintf(stderr, "CUDA Driver error at %s:%d: %s\n", __FILE__, __LINE__, errStr); \
+    CUresult _e = (call); \
+    if (_e != CUDA_SUCCESS) { \
+        const char* _s; cuGetErrorString(_e, &_s); \
+        fprintf(stderr, "CUDA Driver error at %s:%d: %s\n", __FILE__, __LINE__, _s); \
         MPI_Abort(MPI_COMM_WORLD, 1); \
     } \
 } while(0)
 
-// 根据拓扑生成最优伙伴映射
-void generate_optimal_partner_mapping(TopologyAwareBarrier* b) {
-    GlobalTopology* topology = b->topology;
-    
-    // 基于当前通信模式生成伙伴映射
-    switch (b->communication_pattern) {
-        case 1: // ALL_TO_ALL: 全互联，直接使用所有伙伴
-            for (int i = 0; i < b->nranks; i++) {
-                b->optimal_partner_map[i] = (i + 1) % b->nranks;  // 简单轮询
+// ============================================================
+// 拓扑结构：本地节点内所有 GPU 对的链路信息
+// ============================================================
+typedef struct {
+    int   gpu_count;
+    float bw_matrix[MAX_GPUS][MAX_GPUS];   // 实测带宽，单位 GB/s
+    int   nvlink[MAX_GPUS][MAX_GPUS];       // 1 = NVLink，0 = PCIe
+    int   perf_rank[MAX_GPUS][MAX_GPUS];    // cudaDevP2PAttrPerformanceRank（越高越好）
+    int   can_access[MAX_GPUS][MAX_GPUS];   // peer access 是否可用
+} LocalTopology;
+
+// ============================================================
+// 跨 GPU 带宽测量：使用 cudaMemcpyPeer（真正的点对点拷贝）
+//
+// 修复说明（原 bug #1 #2）：
+//   原代码用 cudaMalloc 在 src_gpu 上分配 d_dst，再用 cudaMemcpyDeviceToDevice，
+//   实际上两端内存都在同一 GPU，测的是本地显存带宽，不是跨 GPU 带宽。
+//   修复：d_src 在 src 上，d_dst 在 dst 上，使用 cudaMemcpyPeer 跨卡拷贝。
+// ============================================================
+static float measure_p2p_bandwidth(int src, int dst, size_t bytes) {
+    void *d_src = NULL, *d_dst = NULL;
+
+    CHECK_CUDA(cudaSetDevice(src));
+    CHECK_CUDA(cudaMalloc(&d_src, bytes));
+    CHECK_CUDA(cudaMemset(d_src, 0, bytes));
+
+    CHECK_CUDA(cudaSetDevice(dst));
+    CHECK_CUDA(cudaMalloc(&d_dst, bytes));
+
+    // 开启 peer access（若已开启则忽略错误）
+    CHECK_CUDA(cudaSetDevice(src));
+    {
+        cudaError_t e = cudaDeviceEnablePeerAccess(dst, 0);
+        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled)
+            CHECK_CUDA(e);
+    }
+
+    cudaEvent_t t0, t1;
+    CHECK_CUDA(cudaEventCreate(&t0));
+    CHECK_CUDA(cudaEventCreate(&t1));
+
+    const int REPS = 30;
+    // 预热
+    for (int i = 0; i < 5; i++)
+        CHECK_CUDA(cudaMemcpyPeer(d_dst, dst, d_src, src, bytes));
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    // 正式测量
+    CHECK_CUDA(cudaEventRecord(t0));
+    for (int i = 0; i < REPS; i++)
+        CHECK_CUDA(cudaMemcpyPeer(d_dst, dst, d_src, src, bytes));
+    CHECK_CUDA(cudaEventRecord(t1));
+    CHECK_CUDA(cudaEventSynchronize(t1));
+
+    float ms = 0;
+    CHECK_CUDA(cudaEventElapsedTime(&ms, t0, t1));
+    float bw = ((float)bytes * REPS) / (ms * 1e-3f) / (1024.0f * 1024.0f * 1024.0f);
+
+    CHECK_CUDA(cudaEventDestroy(t0));
+    CHECK_CUDA(cudaEventDestroy(t1));
+
+    CHECK_CUDA(cudaSetDevice(src));
+    CHECK_CUDA(cudaFree(d_src));
+    CHECK_CUDA(cudaSetDevice(dst));
+    CHECK_CUDA(cudaFree(d_dst));
+
+    CHECK_CUDA(cudaSetDevice(src));  // 恢复当前设备
+    return bw;
+}
+
+// ============================================================
+// 本地拓扑发现
+//
+// 修复说明（原 bug #1 #2 #3 #5）：
+//   原代码：所有 rank 硬编码 node_id=0，gpu_count 收集后未存回结构体，
+//           带宽测量实为本地内存带宽。
+//   修复：只处理本地节点（IPC 只能在同节点内使用），
+//         为 my_gpu 实测到各 peer GPU 的带宽，
+//         用 cudaDevP2PAttrNativeAtomicSupported 区分 NVLink/PCIe。
+// ============================================================
+static void discover_local_topology(LocalTopology *topo, int my_gpu, int verbose) {
+    int gpu_count = 0;
+    CHECK_CUDA(cudaGetDeviceCount(&gpu_count));
+    topo->gpu_count = gpu_count;
+
+    for (int i = 0; i < gpu_count; i++) {
+        for (int j = 0; j < gpu_count; j++) {
+            if (i == j) {
+                topo->bw_matrix[i][j]  = 0.0f;
+                topo->nvlink[i][j]     = 0;
+                topo->perf_rank[i][j]  = 0;
+                topo->can_access[i][j] = 1;
+                continue;
             }
-            break;
-            
-        case 2: // INTRA_NODE_OPTIMIZED: 优先同节点通信
-            // 简化版：优先选择同节点GPU
-            for (int i = 0; i < b->nranks; i++) {
-                b->optimal_partner_map[i] = (i + 1) % b->nranks;
+
+            int ca = 0;
+            cudaDeviceCanAccessPeer(&ca, i, j);
+            topo->can_access[i][j] = ca;
+
+            if (!ca) {
+                topo->bw_matrix[i][j] = 0.0f;
+                topo->nvlink[i][j]    = 0;
+                topo->perf_rank[i][j] = 0;
+                continue;
             }
-            break;
-            
-        case 3: // TREE_BASED: 树形通信伙伴
-            // 构建二叉树通信伙伴
-            for (int i = 0; i < b->nranks; i++) {
-                int parent = (i - 1) / 2;
-                if (parent >= 0 && parent < b->nranks) {
-                    b->optimal_partner_map[i] = parent;
-                } else {
-                    b->optimal_partner_map[i] = (i + 1) % b->nranks;
-                }
+
+            // NVLink 判断：仅 NVLink 支持原生原子操作
+            int na = 0;
+            cudaDeviceGetP2PAttribute(&na, cudaDevP2PAttrNativeAtomicSupported, i, j);
+            topo->nvlink[i][j] = na;
+
+            // 性能排名（越高越好）
+            int pr = 0;
+            cudaDeviceGetP2PAttribute(&pr, cudaDevP2PAttrPerformanceRank, i, j);
+            topo->perf_rank[i][j] = pr;
+
+            // 只实测涉及 my_gpu 的链路，避免 O(N^2) 测量时间
+            if (i == my_gpu || j == my_gpu) {
+                topo->bw_matrix[i][j] = measure_p2p_bandwidth(i, j, 64 * 1024 * 1024);
+            } else {
+                // 其余对用链路类型估算（不影响排序正确性）
+                topo->bw_matrix[i][j] = na ? 300.0f : 15.0f;
             }
-            break;
-            
-        case 4: // DISSEMINATION: 传播式通信
-            // 使用传播算法的伙伴选择
-            for (int i = 0; i < b->nranks; i++) {
-                b->optimal_partner_map[i] = (i + (1 << (int)log2(b->nranks))) % b->nranks;
-            }
-            break;
+        }
+    }
+
+    if (verbose) {
+        printf("Local topology from GPU %d (%d GPUs total):\n", my_gpu, gpu_count);
+        for (int j = 0; j < gpu_count; j++) {
+            if (j == my_gpu) continue;
+            printf("  GPU%d -> GPU%d : %6.1f GB/s  %-7s  perf_rank=%d\n",
+                   my_gpu, j,
+                   topo->bw_matrix[my_gpu][j],
+                   topo->nvlink[my_gpu][j] ? "NVLink" : "PCIe",
+                   topo->perf_rank[my_gpu][j]);
+        }
     }
 }
 
+// ============================================================
+// 拓扑感知屏障结构体
+// ============================================================
+struct TopologyAwareBarrier {
+    int rank;
+    int nranks;
+    uint32_t seq_num;
+
+    CUdeviceptr my_flag;
+    CUdeviceptr peer_flags[MAX_GPUS];
+
+    // 按带宽从高到低排列的 peer rank 列表
+    // sorted_peers[0] 是带宽最高的 peer（最先等待）
+    int sorted_peers[MAX_GPUS];
+    int num_peers;
+
+    // 预构建的 cuStreamBatchMemOp 参数（每次只更新 seq_num）
+    CUstreamBatchMemOpParams params[MAX_GPUS + 1];  // 1 write + (nranks-1) waits
+    int num_ops;
+};
+
+// ============================================================
+// 对 (peers[], bw[]) 按 bw 从高到低做插入排序（小数组，N<64）
+// ============================================================
+static void sort_peers_by_bw_desc(int *peers, float *bw, int n) {
+    for (int i = 1; i < n; i++) {
+        int   kp = peers[i];
+        float kb = bw[i];
+        int j = i - 1;
+        while (j >= 0 && bw[j] < kb) {
+            peers[j + 1] = peers[j];
+            bw[j + 1]    = bw[j];
+            j--;
+        }
+        peers[j + 1] = kp;
+        bw[j + 1]    = kb;
+    }
+}
+
+// ============================================================
+// 构建/重建 cuStreamBatchMemOp 参数数组
+//
+// 修复说明（原 bug #2 #7）：
+//   原代码在 init 时构建 params，topology 变化时只更新 optimal_partner_map
+//   但不重建 params，使得拓扑自适应完全无效。
+//   修复：将 params 构建提取为独立函数 build_params()，
+//         init 和拓扑变化时均调用它。
+//         同时去除 static last_topology_version（原 bug #7）。
+// ============================================================
+static void build_params(struct TopologyAwareBarrier *b) {
+    int op = 0;
+
+    // Op 0：写自己的 arrival flag
+    b->params[op].operation            = CU_STREAM_MEM_OP_WRITE_VALUE_32;
+    b->params[op].writeValue.address   = b->my_flag;
+    b->params[op].writeValue.value     = b->seq_num;  // exec 时更新
+    b->params[op].writeValue.flags     = 0;
+    op++;
+
+    // Op 1..N-1：等待各 peer 的 flag，按带宽从高到低排列
+    // 高带宽（NVLink）peer 排在前面，Copy Engine 先轮询快链路
+    for (int i = 0; i < b->num_peers; i++) {
+        int r = b->sorted_peers[i];
+        b->params[op].operation          = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+        b->params[op].waitValue.address  = b->peer_flags[r];
+        b->params[op].waitValue.value    = b->seq_num;  // exec 时更新
+        b->params[op].waitValue.flags    = CU_STREAM_WAIT_VALUE_GEQ;
+        op++;
+    }
+
+    b->num_ops = op;
+}
+
+// ============================================================
 // 初始化拓扑感知屏障
-void topology_aware_barrier_init(TopologyAwareBarrier* b, int rank, int nranks, GlobalTopology* topology) {
-    b->rank = rank;
-    b->nranks = nranks;
+//
+// 修复说明（原 bug #3 #4 #5 合并处理）：
+//   IPC 只能在同一物理节点内使用，因此拓扑感知仅针对本地节点内的
+//   GPU 对。rank -> GPU 映射用 rank % gpu_count。
+//   去除了错误的多节点 node_id / MPI rank 混用逻辑。
+// ============================================================
+void topology_aware_barrier_init(struct TopologyAwareBarrier *b,
+                                  int rank, int nranks,
+                                  const LocalTopology *topo) {
+    b->rank    = rank;
+    b->nranks  = nranks;
     b->seq_num = 0;
-    b->topology = topology;
-    
-    // 设置初始通信模式
-    b->communication_pattern = topology->optimal_communication_pattern;
-    
-    // 分配GPU标志
-    int* d_flag;
+
+    // 分配 flag
+    int *d_flag;
     CHECK_CUDA(cudaMalloc(&d_flag, sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(d_flag, 0, sizeof(uint32_t)));
     b->my_flag = (CUdeviceptr)d_flag;
-    
-    // 交换IPC句柄
+
+    // 通过 MPI 交换 IPC 句柄
     cudaIpcMemHandle_t my_handle;
     CHECK_CUDA(cudaIpcGetMemHandle(&my_handle, d_flag));
-    
+
     cudaIpcMemHandle_t all_handles[MAX_GPUS];
     MPI_Allgather(&my_handle, sizeof(cudaIpcMemHandle_t), MPI_BYTE,
                   all_handles, sizeof(cudaIpcMemHandle_t), MPI_BYTE, MPI_COMM_WORLD);
-    
-    // 打开IPC句柄
+
+    // 打开所有 peer 的 IPC 句柄
     for (int i = 0; i < nranks; i++) {
         if (i == rank) {
             b->peer_flags[i] = b->my_flag;
         } else {
-            void* ptr;
+            void *ptr;
             CHECK_CUDA(cudaIpcOpenMemHandle(&ptr, all_handles[i],
                        cudaIpcMemLazyEnablePeerAccess));
             b->peer_flags[i] = (CUdeviceptr)ptr;
         }
     }
-    
-    // 生成最优伙伴映射
-    generate_optimal_partner_mapping(b);
-    
-    // 预构建批处理参数
-    int op = 0;
-    
-    // 写操作
-    b->params[op].operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
-    b->params[op].writeValue.address = b->my_flag;
-    b->params[op].writeValue.value = 0;
-    b->params[op].writeValue.flags = 0;
-    op++;
-    
-    // 等待操作（基于拓扑优化）
+
+    // 构建按带宽排序的 peer 列表（拓扑感知核心）
+    int my_gpu = rank % topo->gpu_count;
+    b->num_peers = 0;
+    float bw_arr[MAX_GPUS];
+
     for (int r = 0; r < nranks; r++) {
         if (r == rank) continue;
-        // 基于拓扑优先级选择等待伙伴
-        if (b->optimal_partner_map[rank] == r) {  // 优先等待最优伙伴
-            b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
-            b->params[op].waitValue.address = b->peer_flags[r];
-            b->params[op].waitValue.value = 0;
-            b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
-            op++;
-        }
+        int peer_gpu = r % topo->gpu_count;
+        b->sorted_peers[b->num_peers] = r;
+        bw_arr[b->num_peers]          = topo->bw_matrix[my_gpu][peer_gpu];
+        b->num_peers++;
     }
-    
-    // 添加其他伙伴的等待
-    for (int r = 0; r < nranks; r++) {
-        if (r == rank || b->optimal_partner_map[rank] == r) continue;
-        b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
-        b->params[op].waitValue.address = b->peer_flags[r];
-        b->params[op].waitValue.value = 0;
-        b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
-        op++;
-    }
-    
-    b->num_ops = op;
+    sort_peers_by_bw_desc(b->sorted_peers, bw_arr, b->num_peers);
+
+    // 构建 cuStreamBatchMemOp 参数
+    build_params(b);
 }
 
-// 执行拓扑感知屏障
-void topology_aware_barrier_exec(TopologyAwareBarrier* b, CUstream stream) {
-    // 检查拓扑变化
-    static uint64_t last_topology_version = 0;
-    if (b->topology->topology_version != last_topology_version) {
-        b->communication_pattern = b->topology->optimal_communication_pattern;
-        generate_optimal_partner_mapping(b);
-        last_topology_version = b->topology->topology_version;
-        
-        printf("Rank %d: Switching to communication pattern %d\n", 
-               b->rank, b->communication_pattern);
-    }
-    
+// ============================================================
+// 执行屏障
+// ============================================================
+void topology_aware_barrier_exec(struct TopologyAwareBarrier *b, CUstream stream) {
     b->seq_num++;
     uint32_t seq = b->seq_num;
-    
-    // 更新参数
+
     b->params[0].writeValue.value = seq;
-    
-    for (int i = 1; i < b->num_ops; i++) {
+    for (int i = 1; i < b->num_ops; i++)
         b->params[i].waitValue.value = seq;
-    }
-    
-    // 执行批处理操作
+
     CHECK_CU(cuStreamBatchMemOp(stream, b->num_ops, b->params, 0));
 }
 
-// 清理资源
-void topology_aware_barrier_destroy(TopologyAwareBarrier* b) {
+// ============================================================
+// 清理
+// ============================================================
+void topology_aware_barrier_destroy(struct TopologyAwareBarrier *b) {
     for (int i = 0; i < b->nranks; i++) {
-        if (i != b->rank) {
-            cudaIpcCloseMemHandle((void*)b->peer_flags[i]);
-        }
+        if (i != b->rank)
+            cudaIpcCloseMemHandle((void *)b->peer_flags[i]);
     }
-    cudaFree((void*)b->my_flag);
+    cudaFree((void *)b->my_flag);
 }
 
 // ============================================================
-// Topology System Management
+// Main
 // ============================================================
-
-GlobalTopology* topology_system_init(int my_node_id, int my_rank, int total_nodes) {
-    GlobalTopology* topology = (GlobalTopology*)malloc(sizeof(GlobalTopology));
-    
-    topology->total_nodes = total_nodes;
-    topology->total_gpus = 0;
-    topology->topology_version = 0;
-    
-    discover_local_topology(&topology->nodes[my_node_id], my_node_id);
-    exchange_cross_node_info(topology, my_node_id, my_rank);
-    topology->optimal_communication_pattern = analyze_communication_pattern(topology);
-    topology->topology_version++;
-    
-    return topology;
-}
-
-TopologyMonitor* start_topology_monitoring(GlobalTopology* topology, int interval_ms) {
-    TopologyMonitor* monitor = (TopologyMonitor*)malloc(sizeof(TopologyMonitor));
-    
-    monitor->current_topology = topology;
-    monitor->update_interval_ms = interval_ms;
-    monitor->running = 1;
-    
-    pthread_create(&monitor->monitor_thread, NULL, topology_monitor_thread, monitor);
-    
-    return monitor;
-}
-
-void stop_topology_monitoring(TopologyMonitor* monitor) {
-    monitor->running = 0;
-    pthread_join(monitor->monitor_thread, NULL);
-    free(monitor);
-}
-
-// ============================================================
-// Main Function
-// ============================================================
-
-int main(int argc, char* argv[]) {
+int main(int argc, char *argv[]) {
     int rank, size;
-    int num_iters = 100;
-    int warmup = 10;
+    int num_iters = 100, warmup = 10;
 
     MPI_Init(&argc, &argv);
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -543,7 +351,6 @@ int main(int argc, char* argv[]) {
 
     if (argc > 1) num_iters = atoi(argv[1]);
 
-    // 初始化CUDA
     int device_count;
     cudaGetDeviceCount(&device_count);
     int dev = rank % device_count;
@@ -551,31 +358,43 @@ int main(int argc, char* argv[]) {
     CHECK_CU(cuInit(0));
 
     if (rank == 0)
-        printf("Topology-Aware Zero-CTA Barrier (cuStreamBatchMemOp + IPC + Topology)\n"
-               "Ranks: %d, Iterations: %d\n", size, num_iters);
+        printf("Topology-Aware Zero-CTA Barrier (cuStreamBatchMemOp + IPC)\n"
+               "Ranks: %d, Iters: %d\n\n", size, num_iters);
 
-    // 初始化拓扑系统
-    GlobalTopology* topology = topology_system_init(0, rank, size);
-    TopologyMonitor* monitor = start_topology_monitoring(topology, TOPOLOGY_UPDATE_INTERVAL);
+    // 发现本地拓扑（每个 rank 只测自己的 GPU 对外链路）
+    LocalTopology topo;
+    discover_local_topology(&topo, dev, (rank == 0));
+    MPI_Barrier(MPI_COMM_WORLD);  // 等待所有 rank 完成拓扑测量
 
-    // 创建CUDA流
+    // 创建 CUDA 流
     cudaStream_t cuda_stream;
     CHECK_CUDA(cudaStreamCreate(&cuda_stream));
     CUstream stream = (CUstream)cuda_stream;
 
-    // 初始化拓扑感知屏障
-    TopologyAwareBarrier barrier;
-    topology_aware_barrier_init(&barrier, rank, size, topology);
+    // 初始化屏障
+    struct TopologyAwareBarrier barrier;
+    topology_aware_barrier_init(&barrier, rank, size, &topo);
+
+    // 打印 rank 0 的 peer 等待顺序
+    if (rank == 0) {
+        printf("\nRank 0 wait order (high-BW first):");
+        for (int i = 0; i < barrier.num_peers; i++) {
+            int r   = barrier.sorted_peers[i];
+            int gpu = r % topo.gpu_count;
+            printf("  rank%d(GPU%d,%.0fGB/s)", r, gpu,
+                   topo.bw_matrix[dev][gpu]);
+        }
+        printf("\n\n");
+    }
 
     // 计时事件
-    cudaEvent_t* ev_start = (cudaEvent_t*)malloc(num_iters * sizeof(cudaEvent_t));
-    cudaEvent_t* ev_end   = (cudaEvent_t*)malloc(num_iters * sizeof(cudaEvent_t));
+    cudaEvent_t *ev_start = (cudaEvent_t *)malloc(num_iters * sizeof(cudaEvent_t));
+    cudaEvent_t *ev_end   = (cudaEvent_t *)malloc(num_iters * sizeof(cudaEvent_t));
     for (int i = 0; i < num_iters; i++) {
         CHECK_CUDA(cudaEventCreate(&ev_start[i]));
         CHECK_CUDA(cudaEventCreate(&ev_end[i]));
     }
 
-    // 同步
     MPI_Barrier(MPI_COMM_WORLD);
 
     // 预热
@@ -586,8 +405,7 @@ int main(int argc, char* argv[]) {
     MPI_Barrier(MPI_COMM_WORLD);
 
     // 主测试
-    double* latencies = (double*)malloc(num_iters * sizeof(double));
-
+    double *latencies = (double *)malloc(num_iters * sizeof(double));
     for (int iter = 0; iter < num_iters; iter++) {
         CHECK_CUDA(cudaEventRecord(ev_start[iter], cuda_stream));
         topology_aware_barrier_exec(&barrier, stream);
@@ -608,7 +426,7 @@ int main(int argc, char* argv[]) {
     }
     double avg = sum / num_iters;
 
-    // 排序计算百分位
+    // 排序求百分位
     for (int i = 0; i < num_iters - 1; i++)
         for (int j = i + 1; j < num_iters; j++)
             if (latencies[i] > latencies[j]) {
@@ -617,25 +435,21 @@ int main(int argc, char* argv[]) {
     double p50 = latencies[num_iters / 2];
     double p99 = latencies[(int)(num_iters * 0.99)];
 
-    printf("Rank %d: avg=%.2f us, min=%.2f us, max=%.2f us, p50=%.2f us, p99=%.2f us\n",
-           rank, avg, mn, mx, p50, p99);
+    printf("Rank %d (GPU%d): avg=%.2f us  min=%.2f us  p50=%.2f us  p99=%.2f us\n",
+           rank, dev, avg, mn, p50, p99);
 
     // 全局统计
     MPI_Barrier(MPI_COMM_WORLD);
-    double* all_avg = NULL;
-    if (rank == 0) all_avg = (double*)malloc(size * sizeof(double));
+    double *all_avg = NULL, *all_min = NULL, *all_p50 = NULL, *all_p99 = NULL;
+    if (rank == 0) {
+        all_avg = (double *)malloc(size * sizeof(double));
+        all_min = (double *)malloc(size * sizeof(double));
+        all_p50 = (double *)malloc(size * sizeof(double));
+        all_p99 = (double *)malloc(size * sizeof(double));
+    }
     MPI_Gather(&avg, 1, MPI_DOUBLE, all_avg, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-
-    double* all_min = NULL;
-    if (rank == 0) all_min = (double*)malloc(size * sizeof(double));
-    MPI_Gather(&mn, 1, MPI_DOUBLE, all_min, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-
-    double* all_p50 = NULL;
-    if (rank == 0) all_p50 = (double*)malloc(size * sizeof(double));
+    MPI_Gather(&mn,  1, MPI_DOUBLE, all_min, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Gather(&p50, 1, MPI_DOUBLE, all_p50, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-
-    double* all_p99 = NULL;
-    if (rank == 0) all_p99 = (double*)malloc(size * sizeof(double));
     MPI_Gather(&p99, 1, MPI_DOUBLE, all_p99, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
     if (rank == 0) {
@@ -647,19 +461,14 @@ int main(int argc, char* argv[]) {
             gp99 += all_p99[i];
         }
         gavg /= size; gp50 /= size; gp99 /= size;
-        
         printf("========================================\n");
         printf("Topology-Aware Zero-CTA Barrier\n");
-        printf("Ranks: %d, Iterations: %d\n", size, num_iters);
-        printf("Current topology pattern: %d\n", topology->optimal_communication_pattern);
-        printf("Topology version: %lu\n", topology->topology_version);
-        printf("---\n");
-        printf("Global avg:   %.2f us\n", gavg);
-        printf("Global min:   %.2f us\n", gmin);
-        printf("Global p50:   %.2f us\n", gp50);
-        printf("Global p99:   %.2f us\n", gp99);
+        printf("Ranks: %d  Iters: %d\n", size, num_iters);
+        printf("Global avg:  %.2f us\n", gavg);
+        printf("Global min:  %.2f us\n", gmin);
+        printf("Global p50:  %.2f us\n", gp50);
+        printf("Global p99:  %.2f us\n", gp99);
         printf("========================================\n");
-        
         free(all_avg); free(all_min); free(all_p50); free(all_p99);
     }
 
@@ -670,9 +479,6 @@ int main(int argc, char* argv[]) {
         cudaEventDestroy(ev_end[i]);
     }
     free(ev_start); free(ev_end); free(latencies);
-    
-    stop_topology_monitoring(monitor);
-    free(topology);
     cudaStreamDestroy(cuda_stream);
     MPI_Finalize();
     return 0;
