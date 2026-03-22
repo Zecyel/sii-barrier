@@ -141,16 +141,16 @@ int gdr_init(GDRBarrier* b, int node_id, int num_nodes, const char* shared_dir, 
 
     // Exchange via shared file
     char path[512];
-    snprintf(path, sizeof(path), "%s/.gdr_qp_n%d", shared_dir, node_id);
+    snprintf(path, sizeof(path), "%s/.gdr_qpdata_n%d", shared_dir, node_id);
     FILE* f = fopen(path, "wb");
     fwrite(&my_info, sizeof(my_info), 1, f);
     fflush(f); fsync(fileno(f)); fclose(f);
 
-    file_barrier(node_id, num_nodes, shared_dir, "qp");
+    file_barrier(node_id, num_nodes, shared_dir, "qpxchg");
 
     int peer_id = 1 - node_id;
     QPInfo peer_info;
-    snprintf(path, sizeof(path), "%s/.gdr_qp_n%d", shared_dir, peer_id);
+    snprintf(path, sizeof(path), "%s/.gdr_qpdata_n%d", shared_dir, peer_id);
     for (int retry = 0; retry < 100; retry++) {
         f = fopen(path, "rb");
         if (f && (fseek(f, 0, SEEK_END), ftell(f)) >= (long)sizeof(QPInfo)) {
@@ -185,9 +185,9 @@ int gdr_init(GDRBarrier* b, int node_id, int num_nodes, const char* shared_dir, 
 
     if (node_id == 0) {
         for (int n = 0; n < num_nodes; n++) {
-            snprintf(path, sizeof(path), "%s/.gdr_qp_n%d", shared_dir, n); unlink(path);
+            snprintf(path, sizeof(path), "%s/.gdr_qpdata_n%d", shared_dir, n); unlink(path);
         }
-        file_cleanup(0, num_nodes, shared_dir, "qp");
+        file_cleanup(0, num_nodes, shared_dir, "qpxchg");
         file_cleanup(0, num_nodes, shared_dir, "rts");
     }
     return 0;
@@ -263,10 +263,28 @@ int main(int argc, char* argv[]) {
 
     int is_rep = (local_rank == 0);
 
-    if (global_rank == 0)
+    if (global_rank == 0) {
         printf("Hierarchical Barrier (Zero-CTA + GPUDirect RDMA)\n"
                "World: %d (nodes=%d x local=%d), Iters: %d\n",
                world_size, num_nodes, local_size, num_iters);
+        // Clean up any leftover files from previous crashed runs
+        char cp[512];
+        const char* tags[] = {"qpxchg", "qp", "rts", "ready", "warmup", "pre", "stats", NULL};
+        for (int t = 0; tags[t]; t++)
+            for (int n = 0; n < num_nodes; n++) {
+                snprintf(cp, sizeof(cp), "%s/.gdr_%s_n%d", shared_dir, tags[t], n); unlink(cp);
+            }
+        for (int n = 0; n < num_nodes; n++) {
+            snprintf(cp, sizeof(cp), "%s/.gdr_qpdata_n%d", shared_dir, n); unlink(cp);
+        }
+        for (int r = 0; r < world_size; r++) {
+            snprintf(cp, sizeof(cp), "%s/.gdr_stat_r%d", shared_dir, r); unlink(cp);
+        }
+    }
+    MPI_Barrier(MPI_COMM_WORLD);
+    if (num_nodes > 1 && local_rank == 0)
+        file_barrier(node_id, num_nodes, shared_dir, "cleanup");
+    MPI_Barrier(MPI_COMM_WORLD);
 
     // ===== IPC flags for intra-node =====
     int* d_arrival_flag;
