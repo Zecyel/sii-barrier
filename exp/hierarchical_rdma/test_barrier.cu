@@ -284,7 +284,7 @@ void rdma_destroy(RDMABarrier* b) {
 // ============================================================
 int main(int argc, char* argv[]) {
     int num_iters = 100;
-    int warmup = 10;
+    int warmup = 50;
 
     MPI_Init(&argc, &argv);
     int local_rank, local_size;
@@ -399,6 +399,16 @@ int main(int argc, char* argv[]) {
         file_barrier(node_id, num_nodes, shared_dir, "ready");
     MPI_Barrier(MPI_COMM_WORLD);
 
+    // Host-mapped flag for GPU→CPU signaling (avoids cudaStreamSynchronize)
+    volatile uint32_t* h_gpu_done = NULL;   // host pointer (CPU reads)
+    CUdeviceptr d_gpu_done = 0;             // device pointer (GPU writes)
+    if (is_rep && num_nodes > 1) {
+        CHECK_CUDA(cudaHostAlloc((void**)&h_gpu_done, sizeof(uint32_t),
+                   cudaHostAllocMapped | cudaHostAllocWriteCombined));
+        *h_gpu_done = 0;
+        CHECK_CUDA(cudaHostGetDevicePointer((void**)&d_gpu_done, (void*)h_gpu_done, 0));
+    }
+
     // Stream
     cudaStream_t cuda_stream;
     CHECK_CUDA(cudaStreamCreate(&cuda_stream));
@@ -413,6 +423,7 @@ int main(int argc, char* argv[]) {
 
     // Warmup
     uint32_t intra_seq = 0, inter_seq = 0;
+    uint32_t gpu_done_seq = 0;
     for (int w = 0; w < warmup; w++) {
         intra_seq++;
         p1_params[0].writeValue.value = intra_seq;
@@ -421,7 +432,10 @@ int main(int argc, char* argv[]) {
 
         if (num_nodes > 1) {
             if (is_rep) {
-                CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
+                // GPU writes to host flag when Phase 1 done (no cudaStreamSynchronize!)
+                gpu_done_seq++;
+                CHECK_CU(cuStreamWriteValue32(stream, d_gpu_done, gpu_done_seq, 0));
+                while (*h_gpu_done < gpu_done_seq) {}  // CPU spin-wait (tight, no CUDA API)
                 rdma_barrier_exec(&rdma);
             }
             inter_seq++;
@@ -439,8 +453,8 @@ int main(int argc, char* argv[]) {
     // Reset
     CHECK_CUDA(cudaMemset(d_arrival_flag, 0, sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(d_release_flag, 0, sizeof(uint32_t)));
-    intra_seq = 0; inter_seq = 0;
-    if (is_rep && num_nodes > 1) { rdma.seq = 0; *rdma.local_flag = 0; }
+    intra_seq = 0; inter_seq = 0; gpu_done_seq = 0;
+    if (is_rep && num_nodes > 1) { rdma.seq = 0; *rdma.local_flag = 0; *h_gpu_done = 0; }
     MPI_Barrier(MPI_COMM_WORLD);
     if (num_nodes > 1 && local_rank == 0)
         file_barrier(node_id, num_nodes, shared_dir, "pretest");
@@ -459,7 +473,10 @@ int main(int argc, char* argv[]) {
         // Phase 2 + 3: inter-node + release (only if multi-node)
         if (num_nodes > 1) {
             if (is_rep) {
-                CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
+                // GPU signals CPU via host-mapped flag (no cudaStreamSynchronize!)
+                gpu_done_seq++;
+                CHECK_CU(cuStreamWriteValue32(stream, d_gpu_done, gpu_done_seq, 0));
+                while (*h_gpu_done < gpu_done_seq) {}  // tight CPU spin
                 rdma_barrier_exec(&rdma);
             }
             inter_seq++;
