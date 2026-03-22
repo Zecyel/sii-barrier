@@ -489,7 +489,11 @@ int main(int argc, char* argv[]) {
         }
 
         CHECK_CUDA(cudaEventRecord(ev_end[iter], cuda_stream));
-        CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
+        // No cudaStreamSynchronize here — GPU stream ordering handles correctness
+        // Representative's cuStreamWriteValue32 + CPU spin provides Phase 2 sync
+    }
+    // One final sync after all iterations
+    CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
     }
 
     // ===== Stats =====
