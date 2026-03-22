@@ -646,6 +646,13 @@ void analyze_performance(OptimizedZeroCTABarrier* b, int num_iters) {
     free(sorted_times);
 }
 
+// Comparator for qsort (ascending double)
+static int cmp_double(const void* a, const void* b) {
+    double da = *(const double*)a;
+    double db = *(const double*)b;
+    return (da > db) - (da < db);
+}
+
 // ============================================================
 // Main Function
 // ============================================================
@@ -740,32 +747,45 @@ int main(int argc, char* argv[]) {
     // Individual performance analysis
     analyze_performance(&barrier, num_iters);
     
-    // Global statistics
+    // Global statistics — gather every rank's latency array to rank 0 so we can
+    // compute accurate global min/avg/max/p50/p99 across all ranks and iterations.
     MPI_Barrier(MPI_COMM_WORLD);
-    
-    double local_avg = 0;
-    for (int i = 0; i < num_iters; i++) {
-        local_avg += latencies[i];
-    }
-    local_avg /= num_iters;
-    
-    double* all_avg = NULL;
-    if (rank == 0) all_avg = (double*)malloc(size * sizeof(double));
-    MPI_Gather(&local_avg, 1, MPI_DOUBLE, all_avg, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    
+
+    double* all_latencies = NULL;
+    if (rank == 0)
+        all_latencies = (double*)malloc(size * num_iters * sizeof(double));
+    MPI_Gather(latencies, num_iters, MPI_DOUBLE,
+               all_latencies, num_iters, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+
     if (rank == 0) {
-        double global_avg = 0;
-        for (int i = 0; i < size; i++) {
-            global_avg += all_avg[i];
+        int total = size * num_iters;
+        double g_sum = 0, g_min = 1e15, g_max = 0;
+        for (int i = 0; i < total; i++) {
+            g_sum += all_latencies[i];
+            if (all_latencies[i] < g_min) g_min = all_latencies[i];
+            if (all_latencies[i] > g_max) g_max = all_latencies[i];
         }
-        global_avg /= size;
-        
+        double g_avg = g_sum / total;
+
+        // Sort for percentiles
+        double* sorted = (double*)malloc(total * sizeof(double));
+        memcpy(sorted, all_latencies, total * sizeof(double));
+        qsort(sorted, total, sizeof(double), cmp_double);
+
+        double g_p50 = sorted[(int)(total * 0.50)];
+        double g_p99 = sorted[(int)(total * 0.99)];
+
         printf("========================================\n");
-        printf("Global Average Latency: %.2f us\n", global_avg);
+        printf("Global avg: %.2f\n", g_avg);
+        printf("Global min: %.2f\n", g_min);
+        printf("Global max: %.2f\n", g_max);
+        printf("Global p50: %.2f\n", g_p50);
+        printf("Global p99: %.2f\n", g_p99);
         printf("Algorithm: %d, Scale: %d ranks\n", algorithm, size);
         printf("========================================\n");
-        
-        free(all_avg);
+
+        free(sorted);
+        free(all_latencies);
     }
     
     // Cleanup
