@@ -1,6 +1,6 @@
 // NVSHMEM Multi-node Barrier using UID bootstrap
 // Each node runs independent mpirun. NVSHMEM UID bootstrap handles cross-node.
-// nvshmem_barrier_all() works transparently across nodes.
+// nvshmem_sync_all() works transparently across nodes.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +24,7 @@ struct KernelStats {
 };
 
 __device__ void gpu_barrier(int rank, int nranks, volatile int* sync_flag) {
-    nvshmem_barrier_all();
+    nvshmem_sync_all();
     *sync_flag += 1;
 }
 
@@ -155,7 +155,7 @@ int main(int argc, char* argv[]) {
     CHECK_CUDA(cudaMalloc(&d_sync_flag, sizeof(int)));
     CHECK_CUDA(cudaMemset(d_sync_flag, 0, sizeof(int)));
 
-    nvshmem_barrier_all();
+    nvshmem_sync_all();
 
     // Warmup
     for (int w = 0; w < warmup; w++) {
@@ -163,7 +163,7 @@ int main(int argc, char* argv[]) {
         CHECK_CUDA(cudaDeviceSynchronize());
     }
     CHECK_CUDA(cudaMemset(d_sync_flag, 0, sizeof(int)));
-    nvshmem_barrier_all();
+    nvshmem_sync_all();
 
     // Main test
     barrier_test_kernel<<<1, 1>>>(mype, npes, num_iters, d_stats, d_sync_flag);
@@ -201,7 +201,7 @@ int main(int argc, char* argv[]) {
         FILE* f = fopen(sp, "w");
         fprintf(f, "%.6f %.6f %.6f %.6f\n", avg, mn, p50, p99);
         fclose(f);
-        nvshmem_barrier_all();
+        nvshmem_sync_all();
         if (mype == 0) {
             double ga = 0, gm = 1e9, gp = 0, gq = 0;
             for (int r = 0; r < npes; r++) {
