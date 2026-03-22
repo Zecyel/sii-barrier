@@ -404,12 +404,22 @@ int main(int argc, char *argv[]) {
     // Phase 1: full intra-node batch (for non-rep ranks)
     CUstreamBatchMemOpParams p1[MAX_GPUS + 1];
     int p1_ops = 0;
-    p1[p1_ops++] = { CU_STREAM_MEM_OP_WRITE_VALUE_32,
-                     {{peer_arr[local_rank], 0, 0, 0}}, 0 };
+    
+    // Write operation
+    p1[p1_ops].operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
+    p1[p1_ops].writeValue.address = peer_arr[local_rank];
+    p1[p1_ops].writeValue.value = 0;
+    p1[p1_ops].writeValue.flags = 0;
+    p1_ops++;
+    
     for (int r = 0; r < local_size; r++) {
         if (r == local_rank) continue;
-        p1[p1_ops++] = { CU_STREAM_MEM_OP_WAIT_VALUE_32,
-                         {{peer_arr[r], 0, CU_STREAM_WAIT_VALUE_GEQ, 0}}, 0 };
+        // Wait operation
+        p1[p1_ops].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+        p1[p1_ops].waitValue.address = peer_arr[r];
+        p1[p1_ops].waitValue.value = 0;
+        p1[p1_ops].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
+        p1_ops++;
     }
 
     // Phase 3: rep writes all release flags; non-rep waits on own
