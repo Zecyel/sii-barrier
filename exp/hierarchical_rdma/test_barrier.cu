@@ -284,7 +284,7 @@ void rdma_destroy(RDMABarrier* b) {
 // ============================================================
 int main(int argc, char* argv[]) {
     int num_iters = 100;
-    int warmup = 10;
+    int warmup = 50;
 
     MPI_Init(&argc, &argv);
     int local_rank, local_size;
@@ -386,18 +386,62 @@ int main(int argc, char* argv[]) {
 
     // ===== Setup RDMA (representatives only) =====
     RDMABarrier rdma = {};
+    MPI_Barrier(MPI_COMM_WORLD);  // all ranks sync before RDMA setup
     if (is_rep && num_nodes > 1) {
-        MPI_Barrier(MPI_COMM_WORLD);
         if (rdma_init(&rdma, node_id, num_nodes, shared_dir) != 0) {
             fprintf(stderr, "RDMA init failed on node %d\n", node_id);
             MPI_Abort(MPI_COMM_WORLD, 1);
         }
         if (global_rank == 0) printf("RDMA initialized (mlx5_0, GID index %d)\n", IB_GID_INDEX);
     }
-    MPI_Barrier(MPI_COMM_WORLD);
+    MPI_Barrier(MPI_COMM_WORLD);  // all ranks wait for RDMA setup to finish
     if (num_nodes > 1 && local_rank == 0)
         file_barrier(node_id, num_nodes, shared_dir, "ready");
     MPI_Barrier(MPI_COMM_WORLD);
+
+    // Host-mapped flag for GPU→CPU signaling (avoids cudaStreamSynchronize)
+    volatile uint32_t* h_gpu_done = NULL;   // host pointer (CPU reads)
+    CUdeviceptr d_gpu_done = 0;             // device pointer (GPU writes)
+    if (is_rep && num_nodes > 1) {
+        CHECK_CUDA(cudaHostAlloc((void**)&h_gpu_done, sizeof(uint32_t),
+                   cudaHostAllocMapped | cudaHostAllocWriteCombined));
+        *h_gpu_done = 0;
+        CHECK_CUDA(cudaHostGetDevicePointer((void**)&d_gpu_done, (void*)h_gpu_done, 0));
+    }
+
+    // Host-mapped RDMA-done flag: CPU writes after RDMA, GPU waits before Phase 3
+    volatile uint32_t* h_rdma_done = NULL;
+    CUdeviceptr d_rdma_done = 0;
+    if (is_rep && num_nodes > 1) {
+        CHECK_CUDA(cudaHostAlloc((void**)&h_rdma_done, sizeof(uint32_t),
+                   cudaHostAllocMapped));
+        *h_rdma_done = 0;
+        CHECK_CUDA(cudaHostGetDevicePointer((void**)&d_rdma_done, (void*)h_rdma_done, 0));
+    }
+
+    // For representative: split Phase 1 into "write" (1 op) and "wait" (N-1 ops)
+    // so CPU can start RDMA after write, while GPU waits for peers in parallel
+    CUstreamBatchMemOpParams p1_write_params[2];  // write arrival flag
+    int p1_write_ops = 0;
+    CUstreamBatchMemOpParams p1_wait_params[MAX_GPUS];  // wait for peers
+    int p1_wait_ops = 0;
+    if (is_rep && num_nodes > 1) {
+        // Write own arrival flag only
+        p1_write_params[p1_write_ops].operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
+        p1_write_params[p1_write_ops].writeValue.address = peer_arr[local_rank];
+        p1_write_params[p1_write_ops].writeValue.value = 0;
+        p1_write_params[p1_write_ops].writeValue.flags = 0;
+        p1_write_ops++;
+        // Wait for all peers (separate batch, runs in parallel with RDMA)
+        for (int r = 0; r < local_size; r++) {
+            if (r == local_rank) continue;
+            p1_wait_params[p1_wait_ops].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+            p1_wait_params[p1_wait_ops].waitValue.address = peer_arr[r];
+            p1_wait_params[p1_wait_ops].waitValue.value = 0;
+            p1_wait_params[p1_wait_ops].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
+            p1_wait_ops++;
+        }
+    }
 
     // Stream
     cudaStream_t cuda_stream;
@@ -413,24 +457,37 @@ int main(int argc, char* argv[]) {
 
     // Warmup
     uint32_t intra_seq = 0, inter_seq = 0;
+    uint32_t gpu_done_seq = 0;
+    uint32_t warmup_rdma_done = 0;
     for (int w = 0; w < warmup; w++) {
         intra_seq++;
-        p1_params[0].writeValue.value = intra_seq;
-        for (int i = 1; i < p1_ops; i++) p1_params[i].waitValue.value = intra_seq;
-        CHECK_CU(cuStreamBatchMemOp(stream, p1_ops, p1_params, 0));
 
-        if (num_nodes > 1) {
-            if (is_rep) {
-                CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
-                rdma_barrier_exec(&rdma);
-            }
+        if (num_nodes > 1 && is_rep) {
+            // Overlapped warmup
+            p1_write_params[0].writeValue.value = intra_seq;
+            CHECK_CU(cuStreamBatchMemOp(stream, p1_write_ops, p1_write_params, 0));
+            gpu_done_seq++;
+            CHECK_CU(cuStreamWriteValue32(stream, d_gpu_done, gpu_done_seq, 0));
+            for (int i = 0; i < p1_wait_ops; i++) p1_wait_params[i].waitValue.value = intra_seq;
+            CHECK_CU(cuStreamBatchMemOp(stream, p1_wait_ops, p1_wait_params, 0));
+            while (*h_gpu_done < gpu_done_seq) {}
+            rdma_barrier_exec(&rdma);
+            warmup_rdma_done++;
+            *h_rdma_done = warmup_rdma_done;
+            CHECK_CU(cuStreamWaitValue32(stream, d_rdma_done, warmup_rdma_done,
+                     CU_STREAM_WAIT_VALUE_GEQ));
             inter_seq++;
-            if (is_rep) {
-                for (int i = 0; i < p3_ops; i++) p3_params[i].writeValue.value = inter_seq;
-            } else {
-                p3_params[0].waitValue.value = inter_seq;
-            }
+            for (int i = 0; i < p3_ops; i++) p3_params[i].writeValue.value = inter_seq;
             CHECK_CU(cuStreamBatchMemOp(stream, p3_ops, p3_params, 0));
+        } else {
+            p1_params[0].writeValue.value = intra_seq;
+            for (int i = 1; i < p1_ops; i++) p1_params[i].waitValue.value = intra_seq;
+            CHECK_CU(cuStreamBatchMemOp(stream, p1_ops, p1_params, 0));
+            if (num_nodes > 1) {
+                inter_seq++;
+                p3_params[0].waitValue.value = inter_seq;
+                CHECK_CU(cuStreamBatchMemOp(stream, p3_ops, p3_params, 0));
+            }
         }
         CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
         MPI_Barrier(MPI_COMM_WORLD);
@@ -439,41 +496,92 @@ int main(int argc, char* argv[]) {
     // Reset
     CHECK_CUDA(cudaMemset(d_arrival_flag, 0, sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(d_release_flag, 0, sizeof(uint32_t)));
-    intra_seq = 0; inter_seq = 0;
-    if (is_rep && num_nodes > 1) { rdma.seq = 0; *rdma.local_flag = 0; }
+    intra_seq = 0; inter_seq = 0; gpu_done_seq = 0;
+    if (is_rep && num_nodes > 1) {
+        rdma.seq = 0; *rdma.local_flag = 0; *h_gpu_done = 0; *h_rdma_done = 0;
+    }
     MPI_Barrier(MPI_COMM_WORLD);
     if (num_nodes > 1 && local_rank == 0)
         file_barrier(node_id, num_nodes, shared_dir, "pretest");
     MPI_Barrier(MPI_COMM_WORLD);
 
+    // Precise cross-node sync using RDMA before main test (eliminates startup skew)
+    if (num_nodes > 1 && is_rep) {
+        for (int s = 0; s < 10; s++) {
+            rdma.seq++;
+            // RDMA write to peer
+            uint32_t sv = rdma.seq;
+            struct ibv_sge ssge = {}; ssge.addr = (uint64_t)&sv; ssge.length = 4; ssge.lkey = 0;
+            struct ibv_send_wr swr = {}; swr.opcode = IBV_WR_RDMA_WRITE;
+            swr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+            swr.wr.rdma.remote_addr = rdma.peer_addr; swr.wr.rdma.rkey = rdma.peer_rkey;
+            swr.sg_list = &ssge; swr.num_sge = 1;
+            struct ibv_send_wr* bwr; ibv_post_send(rdma.qp, &swr, &bwr);
+            struct ibv_wc wc; while (ibv_poll_cq(rdma.cq, 1, &wc) < 1) {}
+            while (*rdma.local_flag < rdma.seq) {}
+        }
+        // Reset RDMA state for main test
+        rdma.seq = 0; *rdma.local_flag = 0;
+    }
+    MPI_Barrier(MPI_COMM_WORLD);  // all local ranks wait for rep sync
+
     // ===== Main test =====
+    uint32_t rdma_done_seq = 0;
     for (int iter = 0; iter < num_iters; iter++) {
         CHECK_CUDA(cudaEventRecord(ev_start[iter], cuda_stream));
 
-        // Phase 1: intra-node barrier
         intra_seq++;
-        p1_params[0].writeValue.value = intra_seq;
-        for (int i = 1; i < p1_ops; i++) p1_params[i].waitValue.value = intra_seq;
-        CHECK_CU(cuStreamBatchMemOp(stream, p1_ops, p1_params, 0));
 
-        // Phase 2 + 3: inter-node + release (only if multi-node)
-        if (num_nodes > 1) {
-            if (is_rep) {
-                CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
-                rdma_barrier_exec(&rdma);
-            }
+        if (num_nodes > 1 && is_rep) {
+            // OVERLAPPED approach for representative:
+            // 1. Write own arrival flag (fast, local)
+            p1_write_params[0].writeValue.value = intra_seq;
+            CHECK_CU(cuStreamBatchMemOp(stream, p1_write_ops, p1_write_params, 0));
+
+            // 2. Signal CPU that arrival flag is written
+            gpu_done_seq++;
+            CHECK_CU(cuStreamWriteValue32(stream, d_gpu_done, gpu_done_seq, 0));
+
+            // 3. Enqueue wait for all local peers (runs on GPU in parallel with RDMA)
+            for (int i = 0; i < p1_wait_ops; i++)
+                p1_wait_params[i].waitValue.value = intra_seq;
+            CHECK_CU(cuStreamBatchMemOp(stream, p1_wait_ops, p1_wait_params, 0));
+
+            // 4. CPU: spin until GPU wrote arrival flag, then do RDMA
+            while (*h_gpu_done < gpu_done_seq) {}
+            rdma_barrier_exec(&rdma);
+
+            // 5. CPU signals GPU that RDMA is done (write to host-mapped memory)
+            rdma_done_seq++;
+            *h_rdma_done = rdma_done_seq;
+
+            // 6. GPU: wait for RDMA done before Phase 3
+            CHECK_CU(cuStreamWaitValue32(stream, d_rdma_done, rdma_done_seq,
+                     CU_STREAM_WAIT_VALUE_GEQ));
+
+            // Phase 3: release all local ranks
             inter_seq++;
-            if (is_rep) {
-                for (int i = 0; i < p3_ops; i++) p3_params[i].writeValue.value = inter_seq;
-            } else {
-                p3_params[0].waitValue.value = inter_seq;
-            }
+            for (int i = 0; i < p3_ops; i++) p3_params[i].writeValue.value = inter_seq;
             CHECK_CU(cuStreamBatchMemOp(stream, p3_ops, p3_params, 0));
+        } else if (num_nodes > 1) {
+            // Non-representative: standard Phase 1 + Phase 3 wait
+            p1_params[0].writeValue.value = intra_seq;
+            for (int i = 1; i < p1_ops; i++) p1_params[i].waitValue.value = intra_seq;
+            CHECK_CU(cuStreamBatchMemOp(stream, p1_ops, p1_params, 0));
+            inter_seq++;
+            p3_params[0].waitValue.value = inter_seq;
+            CHECK_CU(cuStreamBatchMemOp(stream, p3_ops, p3_params, 0));
+        } else {
+            // Single-node: just Phase 1
+            p1_params[0].writeValue.value = intra_seq;
+            for (int i = 1; i < p1_ops; i++) p1_params[i].waitValue.value = intra_seq;
+            CHECK_CU(cuStreamBatchMemOp(stream, p1_ops, p1_params, 0));
         }
 
         CHECK_CUDA(cudaEventRecord(ev_end[iter], cuda_stream));
-        CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
     }
+    // One final sync after all iterations
+    CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
 
     // ===== Stats =====
     double sum = 0, mn = 1e9, mx = 0;
