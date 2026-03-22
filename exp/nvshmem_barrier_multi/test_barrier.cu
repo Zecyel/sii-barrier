@@ -55,8 +55,6 @@ int main(int argc, char* argv[]) {
     char* env_num_nodes = getenv("NUM_NODES");
     int node_id   = env_node_id   ? atoi(env_node_id)   : 0;
     int num_nodes = env_num_nodes ? atoi(env_num_nodes) : 1;
-    int global_rank = node_id * local_size + local_rank;
-    int world_size  = num_nodes * local_size;
 
     int device_count;
     cudaGetDeviceCount(&device_count);
@@ -118,9 +116,12 @@ int main(int argc, char* argv[]) {
         // Broadcast UID within local MPI
         MPI_Bcast(&uid, sizeof(uid), MPI_BYTE, 0, MPI_COMM_WORLD);
 
+        int global_rank = node_id * local_size + local_rank;
+        int world_size  = num_nodes * local_size;
+
         nvshmemx_init_attr_t attr;
         memset(&attr, 0, sizeof(attr));
-        attr.uid = uid;
+        nvshmemx_set_attr_uniqueid_args(global_rank, world_size, &uid, &attr);
         nvshmemx_init_attr(NVSHMEMX_INIT_WITH_UNIQUEID, &attr);
 
         // Cleanup markers
