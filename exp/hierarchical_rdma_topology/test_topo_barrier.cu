@@ -117,7 +117,11 @@ static int rdma_init(RDMABarrier *b, int node_id, int num_nodes,
     for (int i = 0; i < num_devs; i++)
         if (strcmp(ibv_get_device_name(dev_list[i]), IB_DEVICE) == 0)
             { ib_dev = dev_list[i]; break; }
-    if (!ib_dev) { fprintf(stderr, "IB device %s not found\n", IB_DEVICE); return -1; }
+    if (!ib_dev) {
+        fprintf(stderr, "IB device %s not found\n", IB_DEVICE);
+        ibv_free_device_list(dev_list);
+        return -1;
+    }
 
     b->ctx = ibv_open_device(ib_dev);
     ibv_free_device_list(dev_list);
@@ -514,7 +518,8 @@ int main(int argc, char *argv[]) {
             CHECK_CU(cuStreamWriteValue32(stream, d_gpu_done, gpu_done_seq, 0));
             for (int i = 0; i < p1wt_ops; i++)
                 p1wt[i].waitValue.value = intra_seq;
-            CHECK_CU(cuStreamBatchMemOp(stream, p1wt_ops, p1wt, 0));
+            if (p1wt_ops > 0)
+                CHECK_CU(cuStreamBatchMemOp(stream, p1wt_ops, p1wt, 0));
             while (*h_gpu_done < gpu_done_seq) {}
             rdma_exec(&rdma);
             warmup_rdma_done++;
@@ -604,7 +609,8 @@ int main(int argc, char *argv[]) {
                          gpu_done_seq, 0));
                 for (int i = 0; i < p1wt_ops; i++)
                     p1wt[i].waitValue.value = intra_seq;
-                CHECK_CU(cuStreamBatchMemOp(stream, p1wt_ops, p1wt, 0));
+                if (p1wt_ops > 0)
+                    CHECK_CU(cuStreamBatchMemOp(stream, p1wt_ops, p1wt, 0));
                 while (*h_gpu_done < gpu_done_seq) {}
                 rdma_exec(&rdma);
                 rdma_done_seq++;
@@ -626,6 +632,11 @@ int main(int argc, char *argv[]) {
                 for (int i = 1; i < p1_ops; i++)
                     p1[i].waitValue.value = intra_seq;
                 CHECK_CU(cuStreamBatchMemOp(stream, p1_ops, p1, 0));
+                // Must still release non-rep ranks: they always wait on inter_seq
+                inter_seq++;
+                for (int i = 0; i < p3_ops; i++)
+                    p3[i].writeValue.value = inter_seq;
+                CHECK_CU(cuStreamBatchMemOp(stream, p3_ops, p3, 0));
             }
         } else if (num_nodes > 1) {
             // Non-representative multi-node

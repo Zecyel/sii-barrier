@@ -40,7 +40,7 @@ echo "[Node $NODE_ID] Launching $GPUS_PER_NODE ranks (topology-aware RDMA barrie
 export NODE_ID NUM_NODES SHARED_DIR
 
 # 启动MPI程序
-mpirun --allow-run-as-root -np "$GPUS_PER_NODE" \
+mpirun --allow-run-as-root --bind-to none -np "$GPUS_PER_NODE" \
     --mca coll ^ucc,hcoll --mca btl tcp,self --mca pml ob1 \
     "$BINARY" "$ITERS"
 
