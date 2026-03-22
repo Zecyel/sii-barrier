@@ -67,9 +67,9 @@ ALGORITHMS=(1 2 3 4 5)  # Skip algorithm 0, add algorithm 5 (Adaptive)
 # Algorithm names for reporting
 declare -A ALG_NAMES=(
     [1]="Tree"
-    [2]="Butterfly"
-    [3]="Dissemination"
-    [4]="Zero-CTA-IPC"
+    [2]="Dissemination"
+    [3]="Staged"
+    [4]="Multi-Stream"
     [5]="Adaptive"
 )
 
