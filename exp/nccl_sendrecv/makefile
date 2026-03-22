@@ -4,7 +4,7 @@ NCCLFLAGS = -lnccl
 WFLAGS = -Wno-deprecated-gpu-targets
 
 ALGO ?= dissemination
-NPROCS ?= 4
+NPROCS ?= 8
 ITERS ?= 100
 
 build: test_barrier.cu
