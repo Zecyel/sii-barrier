@@ -74,15 +74,13 @@ uint64_t get_time_us() {
     return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
 }
 
-// Optimized signal value generation (avoid monotonically increasing)
-uint32_t generate_optimized_signal(int iteration, int rank, int nranks) {
-    // Use bit patterns instead of simple increment
-    // This helps avoid potential numerical issues and improves cache behavior
-    uint32_t base = iteration % 65536;
-    uint32_t rank_pattern = rank << 16;
-    
-    // XOR pattern for better distribution
-    return base ^ rank_pattern ^ (iteration >> 16);
+// Signal value generation: must be monotonically increasing for CU_STREAM_WAIT_VALUE_GEQ.
+// All ranks write the SAME value per iteration so wait ops can use a uniform expected value.
+// NOTE: XOR-based per-rank encoding was removed because:
+//   (a) GEQ requires monotonic values; XOR breaks this across iterations.
+//   (b) Each rank waited for its OWN rank's signal, not the peer's, causing permanent stall.
+uint32_t generate_optimized_signal(int iteration) {
+    return (uint32_t)(iteration + 1);  // +1 avoids the initial flag value of 0
 }
 
 // Determine optimal algorithm based on scale
@@ -151,6 +149,7 @@ struct OptimizedZeroCTABarrier {
     uint64_t* barrier_times;
     uint64_t* wait_times;
     int current_iteration;
+    int max_iters;  // capacity of barrier_times / wait_times arrays
 };
 
 // ============================================================
@@ -158,12 +157,24 @@ struct OptimizedZeroCTABarrier {
 // ============================================================
 
 // Initialize barrier with optimized parameters
-void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int nranks, enum OptimizedAlgorithm algorithm) {
+void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int nranks,
+                                     enum OptimizedAlgorithm algorithm, int max_iters) {
+    // Resolve ADAPTIVE *before* any allocations to avoid double-init via recursion.
+    // The original recursive approach re-ran cudaMalloc, MPI_Allgather, and IpcOpenMemHandle,
+    // causing memory leaks, IPC handle duplication, and MPI collective mismatch (deadlock).
+    if (algorithm == ALG_ADAPTIVE) {
+        algorithm = select_optimal_algorithm(nranks);
+        if (rank == 0) {
+            printf("Rank %d: Adaptive selected algorithm: %d\n", rank, algorithm);
+        }
+    }
+
     b->rank = rank;
     b->nranks = nranks;
     b->algorithm = algorithm;
     b->seq_num = 0;
     b->current_iteration = 0;
+    b->max_iters = max_iters;
 
     // Allocate flag memory (same as original)
     int* d_flag;
@@ -326,12 +337,10 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
             break;
             
         case ALG_ADAPTIVE:
-            // Adaptive: choose best algorithm based on current conditions
-            b->algorithm = select_optimal_algorithm(nranks);
-            printf("Rank %d: Using adaptive algorithm (selected: %d)\n", rank, b->algorithm);
-            // Recurse with selected algorithm
-            optimized_zero_cta_barrier_init(b, rank, nranks, b->algorithm);
-            return;
+            // Should never reach here: ADAPTIVE is resolved at the top of init().
+            fprintf(stderr, "Rank %d: BUG — ALG_ADAPTIVE reached switch body\n", rank);
+            MPI_Abort(MPI_COMM_WORLD, 1);
+            break;
     }
 
     // Pre-build batch parameters (optimized version)
@@ -340,7 +349,7 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
     // Op 0: Write my arrival flag (optimized signal)
     b->params[op].operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
     b->params[op].writeValue.address = b->my_flag;
-    b->params[op].writeValue.value = generate_optimized_signal(0, rank, nranks);
+    b->params[op].writeValue.value = generate_optimized_signal(0);
     b->params[op].writeValue.flags = 0;
     op++;
 
@@ -352,38 +361,52 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
                 if (r == rank) continue;
                 b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
                 b->params[op].waitValue.address = b->peer_flags[r];
-                b->params[op].waitValue.value = generate_optimized_signal(0, rank, nranks);
+                b->params[op].waitValue.value = generate_optimized_signal(0);
                 b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
                 op++;
             }
             break;
             
         case ALG_TREE_BASED_WAIT:
-            // Tree-based: wait only for tree partners
-            for (int i = 0; i < b->opt.tree.num_wait_partners; i++) {
-                if (b->opt.tree.wait_partners[i] != -1) {
-                    b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
-                    b->params[op].waitValue.address = b->peer_flags[b->opt.tree.wait_partners[i]];
-                    b->params[op].waitValue.value = generate_optimized_signal(0, rank, nranks);
-                    b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
-                    op++;
-                }
+            // CORRECTNESS NOTE: A true tree barrier requires TWO sequential phases:
+            //   Phase 1 (gather):    leaves write flag, parent waits for all children,
+            //                        then parent writes, grandparent waits, … up to root.
+            //   Phase 2 (broadcast): root writes ack, children wait for root ack, then
+            //                        signal their children, and so on downward.
+            // A single cuStreamBatchMemOp batch cannot express sequential phases.
+            // The single-phase approach here is UNSAFE: rank 0 waits for {1,2}, but rank 1
+            // writes its flag immediately (before waiting for its own children {3,4}), so
+            // rank 0 can exit before ranks 3/4 have reached the barrier.
+            //
+            // Safe workaround: fall back to full-wait semantics (wait for ALL peers),
+            // which guarantees correctness at the cost of the tree optimization.
+            for (int r = 0; r < b->nranks; r++) {
+                if (r == b->rank) continue;
+                b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+                b->params[op].waitValue.address = b->peer_flags[r];
+                b->params[op].waitValue.value = generate_optimized_signal(0);
+                b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
+                op++;
             }
+            b->num_ops = b->nranks;  // 1 write + (nranks-1) waits
             break;
             
         case ALG_DISSEMINATION_WAIT:
-            // Dissemination: wait for round partners
-            for (int r = 0; r < b->opt.dissem.num_rounds; r++) {
-                for (int p = 0; p < 2; p++) {
-                    if (b->opt.dissem.round_partners[r][p] != rank) {
-                        b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
-                        b->params[op].waitValue.address = b->peer_flags[b->opt.dissem.round_partners[r][p]];
-                        b->params[op].waitValue.value = generate_optimized_signal(0, rank, nranks);
-                        b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
-                        op++;
-                    }
-                }
+            // CORRECTNESS NOTE: The dissemination barrier requires rounds to execute
+            // SEQUENTIALLY: round r+1 must not begin until round r completes on all
+            // participating ranks.  Collapsing all rounds into a single batch loses this
+            // ordering guarantee.  Each round must be a separate cuStreamBatchMemOp call
+            // issued inside exec() (not pre-built here).
+            // Safe workaround: fall back to full-wait semantics for pre-built params.
+            for (int r = 0; r < b->nranks; r++) {
+                if (r == rank) continue;
+                b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+                b->params[op].waitValue.address = b->peer_flags[r];
+                b->params[op].waitValue.value = generate_optimized_signal(0);
+                b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
+                op++;
             }
+            b->num_ops = b->nranks;  // 1 write + (nranks-1) waits
             break;
             
         case ALG_STAGED_ACCESS:
@@ -394,7 +417,7 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
                     if (b->opt.staged.stage_partners[s][i] != rank) {
                         b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
                         b->params[op].waitValue.address = b->peer_flags[b->opt.staged.stage_partners[s][i]];
-                        b->params[op].waitValue.value = generate_optimized_signal(0, rank, nranks);
+                        b->params[op].waitValue.value = generate_optimized_signal(0);
                         b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
                         op++;
                     }
@@ -408,7 +431,7 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
                 if (r == rank) continue;
                 b->params[op].operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
                 b->params[op].waitValue.address = b->peer_flags[r];
-                b->params[op].waitValue.value = generate_optimized_signal(0, rank, nranks);
+                b->params[op].waitValue.value = generate_optimized_signal(0);
                 b->params[op].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
                 op++;
             }
@@ -418,15 +441,15 @@ void optimized_zero_cta_barrier_init(OptimizedZeroCTABarrier* b, int rank, int n
             break;
     }
 
-    // Allocate performance tracking arrays
-    b->barrier_times = (uint64_t*)malloc(1000 * sizeof(uint64_t));  // Assume max 1000 iterations
-    b->wait_times = (uint64_t*)malloc(1000 * sizeof(uint64_t));
+    // Allocate performance tracking arrays sized to actual usage
+    b->barrier_times = (uint64_t*)malloc(max_iters * sizeof(uint64_t));
+    b->wait_times    = (uint64_t*)malloc(max_iters * sizeof(uint64_t));
 }
 
 // Optimized barrier execution with retry mechanism
 void optimized_zero_cta_barrier_exec(OptimizedZeroCTABarrier* b, CUstream stream) {
     b->seq_num++;
-    uint32_t signal_value = generate_optimized_signal(b->seq_num, b->rank, b->nranks);
+    uint32_t signal_value = generate_optimized_signal(b->seq_num);
     
     // Debug: print current iteration info
     if (b->current_iteration < 5) {  // Only print first few iterations for debugging
@@ -448,18 +471,29 @@ void optimized_zero_cta_barrier_exec(OptimizedZeroCTABarrier* b, CUstream stream
         uint64_t start_time = get_time_us();
         
         if (b->algorithm == ALG_MULTI_STREAM) {
-            // Multi-stream execution
-            int op_start = 0;
-            for (int s = 0; s < MAX_STREAMS; s++) {
-                if (b->opt.multi_stream.ops_per_stream[s] > 0) {
-                    result = cuStreamBatchMemOp(b->opt.multi_stream.streams[s], 
-                                               b->opt.multi_stream.ops_per_stream[s], 
-                                               &b->params[op_start], 0);
-                    if (result != CUDA_SUCCESS) break;
-                    op_start += b->opt.multi_stream.ops_per_stream[s];
-                }
+            // Multi-stream execution.
+            // ORDERING FIX: The write op (params[0]) MUST complete before any peer can
+            // satisfy its wait for our flag.  If stream 1 starts its waits concurrently
+            // with stream 0's write, other ranks may spin indefinitely waiting for a flag
+            // we haven't written yet.
+            // Fix: submit the write op alone on stream 0, synchronize it, then submit
+            // the wait ops split across both streams.
+            result = cuStreamBatchMemOp(b->opt.multi_stream.streams[0], 1, &b->params[0], 0);
+            if (result == CUDA_SUCCESS) {
+                // Ensure our flag is visible to peers before we start waiting
+                result = (CUresult)cudaStreamSynchronize(
+                    (cudaStream_t)b->opt.multi_stream.streams[0]);
             }
-            
+            if (result == CUDA_SUCCESS) {
+                int half0 = b->opt.multi_stream.ops_per_stream[0] - 1;  // waits on stream 0
+                int half1 = b->opt.multi_stream.ops_per_stream[1];       // waits on stream 1
+                if (half0 > 0)
+                    result = cuStreamBatchMemOp(b->opt.multi_stream.streams[0],
+                                               half0, &b->params[1], 0);
+                if (result == CUDA_SUCCESS && half1 > 0)
+                    result = cuStreamBatchMemOp(b->opt.multi_stream.streams[1],
+                                               half1, &b->params[1 + half0], 0);
+            }
             // Synchronize all streams
             if (result == CUDA_SUCCESS) {
                 for (int s = 0; s < MAX_STREAMS; s++) {
@@ -475,8 +509,10 @@ void optimized_zero_cta_barrier_exec(OptimizedZeroCTABarrier* b, CUstream stream
         
         if (result == CUDA_SUCCESS) {
             uint64_t end_time = get_time_us();
-            b->barrier_times[b->current_iteration] = end_time - start_time;
-            b->wait_times[b->current_iteration] = end_time - start_time;  // Simplified
+            if (b->current_iteration < b->max_iters) {
+                b->barrier_times[b->current_iteration] = end_time - start_time;
+                b->wait_times[b->current_iteration]    = end_time - start_time;
+            }
             
             // Debug: print successful execution
             if (b->current_iteration < 5) {
@@ -583,9 +619,12 @@ void analyze_performance(OptimizedZeroCTABarrier* b, int num_iters) {
     
     double avg = sum / num_iters;
     
-    // Calculate percentiles
+    // Calculate percentiles — must convert uint64_t → double element-by-element;
+    // memcpy would reinterpret the raw bits giving garbage values (e.g. 1000 us → ~5e-321).
     double* sorted_times = (double*)malloc(num_iters * sizeof(double));
-    memcpy(sorted_times, b->barrier_times, num_iters * sizeof(double));
+    for (int i = 0; i < num_iters; i++) {
+        sorted_times[i] = (double)b->barrier_times[i];
+    }
     
     // Simple bubble sort (for small num_iters)
     for (int i = 0; i < num_iters - 1; i++) {
@@ -638,14 +677,14 @@ int main(int argc, char* argv[]) {
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
     
-    // Init CUDA
+    // Init CUDA Driver API first — cuInit must precede all other CUDA calls
+    CHECK_CU(cuInit(0));
+
+    // Init CUDA Runtime
     int device_count;
     cudaGetDeviceCount(&device_count);
     int dev = rank % device_count;
     CHECK_CUDA(cudaSetDevice(dev));
-    
-    // Init CUDA Driver API
-    CHECK_CU(cuInit(0));
     
     if (rank == 0) {
         printf("Optimized Zero-CTA Barrier Test\n");
@@ -660,7 +699,8 @@ int main(int argc, char* argv[]) {
     
     // Initialize optimized barrier
     OptimizedZeroCTABarrier barrier;
-    optimized_zero_cta_barrier_init(&barrier, rank, size, (enum OptimizedAlgorithm)algorithm);
+    optimized_zero_cta_barrier_init(&barrier, rank, size, (enum OptimizedAlgorithm)algorithm,
+                                    warmup + num_iters);
     
     // Timing events
     cudaEvent_t* ev_start = (cudaEvent_t*)malloc(num_iters * sizeof(cudaEvent_t));
