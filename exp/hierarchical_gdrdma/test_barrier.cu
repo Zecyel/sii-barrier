@@ -437,15 +437,13 @@ int main(int argc, char* argv[]) {
     if (num_nodes > 1 && local_rank == 0) file_barrier(node_id, num_nodes, shared_dir, "pre");
     MPI_Barrier(MPI_COMM_WORLD);
 
-    // RDMA sync before test
+    // RDMA sync before test (use GPU-side wait, not CPU polling)
     if (num_nodes > 1 && is_rep) {
         for (int s = 0; s < 10; s++) {
             gdr_barrier_exec(&rdma);
-            // Wait for peer write in GPU memory (from CPU side, poll GPU mem)
-            // Can't use cuStreamWaitValue32 here (need CPU sync), so poll d_flag from host
-            // With GDR, we can't easily read GPU mem from CPU. Use cudaMemcpy.
-            uint32_t val = 0;
-            while (val < rdma.seq) cudaMemcpy(&val, rdma.d_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+            // GPU waits for peer's RDMA write to land in local GPU memory
+            CHECK_CU(cuStreamWaitValue32(stream, rdma.d_flag_cu, rdma.seq, CU_STREAM_WAIT_VALUE_GEQ));
+            CHECK_CUDA(cudaStreamSynchronize(cuda_stream));
         }
         rdma.seq = 0;
         CHECK_CUDA(cudaMemset(rdma.d_flag, 0, sizeof(uint32_t)));
