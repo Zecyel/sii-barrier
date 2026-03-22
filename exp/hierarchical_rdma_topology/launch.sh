@@ -17,8 +17,10 @@ if [ "$NUM_NODES" -gt 1 ]; then
         echo "[Node $NODE_ID] Building topology-aware barrier..."
         # 确保在源代码目录编译
         cd "$SCRIPT_DIR" && make build
-        # 将可执行文件复制到共享目录
-        cp "$SCRIPT_DIR/test_topo_barrier" "$SHARED_DIR/"
+        # 将可执行文件复制到共享目录（源和目标相同时跳过）
+        if [ ! "$SCRIPT_DIR/test_topo_barrier" -ef "$SHARED_DIR/test_topo_barrier" ]; then
+            cp "$SCRIPT_DIR/test_topo_barrier" "$SHARED_DIR/"
+        fi
         touch "${SHARED_DIR}/.topo_build_done"
     else
         echo "[Node $NODE_ID] Waiting for build..."
@@ -40,7 +42,7 @@ echo "[Node $NODE_ID] Launching $GPUS_PER_NODE ranks (topology-aware RDMA barrie
 export NODE_ID NUM_NODES SHARED_DIR
 
 # 启动MPI程序
-mpirun --allow-run-as-root -np "$GPUS_PER_NODE" \
+mpirun --allow-run-as-root --bind-to none -np "$GPUS_PER_NODE" \
     --mca coll ^ucc,hcoll --mca btl tcp,self --mca pml ob1 \
     "$BINARY" "$ITERS"
 

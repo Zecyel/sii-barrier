@@ -117,7 +117,11 @@ static int rdma_init(RDMABarrier *b, int node_id, int num_nodes,
     for (int i = 0; i < num_devs; i++)
         if (strcmp(ibv_get_device_name(dev_list[i]), IB_DEVICE) == 0)
             { ib_dev = dev_list[i]; break; }
-    if (!ib_dev) { fprintf(stderr, "IB device %s not found\n", IB_DEVICE); return -1; }
+    if (!ib_dev) {
+        fprintf(stderr, "IB device %s not found\n", IB_DEVICE);
+        ibv_free_device_list(dev_list);
+        return -1;
+    }
 
     b->ctx = ibv_open_device(ib_dev);
     ibv_free_device_list(dev_list);
@@ -125,7 +129,9 @@ static int rdma_init(RDMABarrier *b, int node_id, int num_nodes,
 
     b->pd = ibv_alloc_pd(b->ctx);
     b->cq = ibv_create_cq(b->ctx, 16, NULL, NULL, 0);
-    posix_memalign((void **)&b->local_flag, 64, sizeof(uint32_t));
+    if (posix_memalign((void **)&b->local_flag, 64, sizeof(uint32_t)) != 0) {
+        fprintf(stderr, "posix_memalign failed\n"); return -1;
+    }
     *b->local_flag = 0;  b->seq = 0;
 
     b->mr = ibv_reg_mr(b->pd, (void *)b->local_flag, sizeof(uint32_t),
@@ -164,8 +170,10 @@ static int rdma_init(RDMABarrier *b, int node_id, int num_nodes,
             fseek(f, 0, SEEK_END);
             if (ftell(f) >= (long)sizeof(QPInfo)) {
                 fseek(f, 0, SEEK_SET);
-                fread(&peer_info, sizeof(peer_info), 1, f);
-                fclose(f); break;
+                if (fread(&peer_info, sizeof(peer_info), 1, f) == 1) {
+                    fclose(f); break;
+                }
+                fclose(f);
             }
             fclose(f);
         }
@@ -514,7 +522,8 @@ int main(int argc, char *argv[]) {
             CHECK_CU(cuStreamWriteValue32(stream, d_gpu_done, gpu_done_seq, 0));
             for (int i = 0; i < p1wt_ops; i++)
                 p1wt[i].waitValue.value = intra_seq;
-            CHECK_CU(cuStreamBatchMemOp(stream, p1wt_ops, p1wt, 0));
+            if (p1wt_ops > 0)
+                CHECK_CU(cuStreamBatchMemOp(stream, p1wt_ops, p1wt, 0));
             while (*h_gpu_done < gpu_done_seq) {}
             rdma_exec(&rdma);
             warmup_rdma_done++;
@@ -604,7 +613,8 @@ int main(int argc, char *argv[]) {
                          gpu_done_seq, 0));
                 for (int i = 0; i < p1wt_ops; i++)
                     p1wt[i].waitValue.value = intra_seq;
-                CHECK_CU(cuStreamBatchMemOp(stream, p1wt_ops, p1wt, 0));
+                if (p1wt_ops > 0)
+                    CHECK_CU(cuStreamBatchMemOp(stream, p1wt_ops, p1wt, 0));
                 while (*h_gpu_done < gpu_done_seq) {}
                 rdma_exec(&rdma);
                 rdma_done_seq++;
@@ -626,6 +636,11 @@ int main(int argc, char *argv[]) {
                 for (int i = 1; i < p1_ops; i++)
                     p1[i].waitValue.value = intra_seq;
                 CHECK_CU(cuStreamBatchMemOp(stream, p1_ops, p1, 0));
+                // Must still release non-rep ranks: they always wait on inter_seq
+                inter_seq++;
+                for (int i = 0; i < p3_ops; i++)
+                    p3[i].writeValue.value = inter_seq;
+                CHECK_CU(cuStreamBatchMemOp(stream, p3_ops, p3, 0));
             }
         } else if (num_nodes > 1) {
             // Non-representative multi-node
@@ -689,7 +704,8 @@ int main(int argc, char *argv[]) {
             for (int r = 0; r < world_size; r++) {
                 snprintf(sp, sizeof(sp), "%s/.rdma_stat_r%d", shared_dir, r);
                 FILE *f = fopen(sp, "r"); double a, m, p, q;
-                fscanf(f, "%lf %lf %lf %lf", &a, &m, &p, &q);
+                if (fscanf(f, "%lf %lf %lf %lf", &a, &m, &p, &q) != 4)
+                    a = m = p = q = 0.0;
                 fclose(f); unlink(sp);
                 ga += a; if (m < gm) gm = m; gp += p; gq += q;
             }
