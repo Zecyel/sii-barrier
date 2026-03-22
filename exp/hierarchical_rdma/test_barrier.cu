@@ -386,15 +386,15 @@ int main(int argc, char* argv[]) {
 
     // ===== Setup RDMA (representatives only) =====
     RDMABarrier rdma = {};
+    MPI_Barrier(MPI_COMM_WORLD);  // all ranks sync before RDMA setup
     if (is_rep && num_nodes > 1) {
-        MPI_Barrier(MPI_COMM_WORLD);
         if (rdma_init(&rdma, node_id, num_nodes, shared_dir) != 0) {
             fprintf(stderr, "RDMA init failed on node %d\n", node_id);
             MPI_Abort(MPI_COMM_WORLD, 1);
         }
         if (global_rank == 0) printf("RDMA initialized (mlx5_0, GID index %d)\n", IB_GID_INDEX);
     }
-    MPI_Barrier(MPI_COMM_WORLD);
+    MPI_Barrier(MPI_COMM_WORLD);  // all ranks wait for RDMA setup to finish
     if (num_nodes > 1 && local_rank == 0)
         file_barrier(node_id, num_nodes, shared_dir, "ready");
     MPI_Barrier(MPI_COMM_WORLD);

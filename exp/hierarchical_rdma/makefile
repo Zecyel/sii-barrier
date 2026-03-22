@@ -1,7 +1,7 @@
 NVCC = nvcc
 MPIFLAGS = -lmpi -L/usr/local/mpi/lib -I/usr/local/mpi/include
 CUDAFLAGS = -lcuda
-IBFLAGS = -libverbs
+IBFLAGS = -l:libibverbs.so.1
 WFLAGS = -Wno-deprecated-gpu-targets
 
 NPROCS ?= 8
