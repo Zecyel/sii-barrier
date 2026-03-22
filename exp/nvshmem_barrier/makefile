@@ -1,28 +1,21 @@
-# Adjust NVSHMEM_HOME to your installation path
+NVCC = nvcc
 NVSHMEM_HOME ?= $(HOME)/nvshmem
 
-NVCC = nvcc
-MPIFLAGS = -lmpi -L/usr/local/mpi/lib -I/usr/local/mpi/include
-NVSHMEM_FLAGS = -I$(NVSHMEM_HOME)/include \
-                -L$(NVSHMEM_HOME)/lib -lnvshmem_host -lnvshmem_device
-CUDAFLAGS = -lcuda -lcudart
+MPIFLAGS = -lmpi -L/opt/hpcx/ompi/lib -I/opt/hpcx/ompi/include
+ARCHFLAGS = -arch=sm_90
+CUDAFLAGS = -lcuda
+NVSHMEMFLAGS = -I$(NVSHMEM_HOME)/include -L$(NVSHMEM_HOME)/lib -lnvshmem_host -lnvshmem_device -Xlinker -rpath=$(NVSHMEM_HOME)/lib
 WFLAGS = -Wno-deprecated-gpu-targets
-# NVSHMEM needs C++17 for some headers
-CXXFLAGS = -std=c++17
 
 NPROCS ?= 8
 ITERS ?= 100
 
 build: test_barrier.cu
-	$(NVCC) -o test_barrier test_barrier.cu \
-		$(NVSHMEM_FLAGS) $(MPIFLAGS) $(CUDAFLAGS) $(WFLAGS) \
-		-Xcompiler "-Wl,-rpath,$(NVSHMEM_HOME)/lib"
+	$(NVCC) -o test_barrier test_barrier.cu $(ARCHFLAGS) $(NVSHMEMFLAGS) $(MPIFLAGS) $(CUDAFLAGS) $(WFLAGS)
 
 run: test_barrier
 	mpirun --allow-run-as-root -np $(NPROCS) \
 		--mca coll ^ucc,hcoll --mca btl tcp,self --mca pml ob1 \
-		-x LD_LIBRARY_PATH=$(NVSHMEM_HOME)/lib:$$LD_LIBRARY_PATH \
-		-x NVSHMEM_BOOTSTRAP=MPI \
 		./test_barrier $(ITERS)
 
 clean:
