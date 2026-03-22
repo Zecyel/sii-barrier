@@ -45,8 +45,8 @@
 static int g_rank = 0;
 
 int main(int argc, char* argv[]) {
-    int num_iters = 100;
-    int warmup = 50;
+    int num_iters = 1000;
+    int warmup = 100;
 
     MPI_Init(&argc, &argv);
     int local_rank, local_size;
@@ -270,6 +270,11 @@ int main(int argc, char* argv[]) {
     intra_seq = 0; inter_seq = 0; gpu_done_seq = 0;
     if (num_nodes > 1) *h_gpu_done = 0;
     MPI_Barrier(MPI_COMM_WORLD);
+
+    // Precise cross-node sync: use nvshmem_barrier_all to align all PEs tightly
+    for (int s = 0; s < 20; s++) {
+        nvshmem_barrier_all();
+    }
 
     // ===== Main test =====
     for (int iter = 0; iter < num_iters; iter++) {
