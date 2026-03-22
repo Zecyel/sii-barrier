@@ -6,10 +6,10 @@ CUDA_ARCH = -arch=sm_89
 
 
 
-# OpenMPI (system — detected via pkg-config)
-MPI_INC  = /usr/lib/x86_64-linux-gnu/openmpi/include
-MPI_LIB  = /usr/lib/x86_64-linux-gnu/openmpi/lib
-MPIFLAGS = -I$(MPI_INC) -L$(MPI_LIB) -lmpi
+# OpenMPI (system — detected via pkg-config
+
+MPIFLAGS = -lmpi -L/usr/local/mpi/lib -I/usr/local/mpi/include
+
 
 CUDAFLAGS  = -lcuda
 IBFLAGS    = -l:libibverbs.so.1
