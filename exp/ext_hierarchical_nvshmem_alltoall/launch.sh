@@ -16,7 +16,7 @@ NUM_NODES=${2:?"Usage: $0 <node_id> <num_nodes> <shared_dir> [iters]"}
 SHARED_DIR=${3:?"Usage: $0 <node_id> <num_nodes> <shared_dir> [iters]"}
 ITERS=${4:-1000}
 GPUS_PER_NODE=${GPUS_PER_NODE:-8}
-NVSHMEM_SHARED=$HOME/nvshmem
+NVSHMEM_SHARED=/inspire/hdd/project/mianxianggpujiedian/261130135/nvshmem
 
 BINARY="${SHARED_DIR}/test_barrier"
 TOTAL_PES=$((NUM_NODES * GPUS_PER_NODE))
